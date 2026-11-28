@@ -144,7 +144,11 @@ export async function deleteConversation(id: string) {
 
 /**
  * 流式聊天
- * POST /api/conversations/:id/chat/stream
+ * POST /api/langchain/conversations/:id/chat/stream
+ *
+ * 当前请求已切换到 LangChain 版会话聊天接口；后端实现由手写 DeepSeek SSE
+ * 改为 LCEL 流式链，但事件格式仍保持 data: {"content":"..."} 与 data: [DONE]，
+ * 因此本文件原有的解析逻辑和 Pinia 调用方无需改变。
  *
  * 实现要点：
  * 1. 使用 fetch 读取 ReadableStream，而不是 EventSource
@@ -160,18 +164,23 @@ export async function deleteConversation(id: string) {
  * @param options.onMessage 每收到一段增量文本时的回调
  */
 export async function streamChat(options: StreamOptions) {
-  const response = await fetch(`/api/conversations/${options.conversationId}/chat/stream`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      // 声明期望的响应类型为 SSE
-      Accept: 'text/event-stream',
+  // 使用 LangChain 版会话流式接口；会话 ID 放在路径中，本次问题放在 JSON 请求体中。
+  // signal 会直接传给 fetch，用户停止生成时浏览器会中断请求，后端随之 abort 模型流。
+  const response = await fetch(
+    `/api/langchain/conversations/${options.conversationId}/chat/stream`,
+    {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        // 声明期望的响应类型为 SSE
+        Accept: 'text/event-stream',
+      },
+      body: JSON.stringify({
+        content: options.content,
+      }),
+      signal: options.signal,
     },
-    body: JSON.stringify({
-      content: options.content,
-    }),
-    signal: options.signal,
-  })
+  )
 
   if (!response.ok) {
     throw new Error(`请求失败：HTTP ${response.status}`)

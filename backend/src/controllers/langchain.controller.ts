@@ -2,10 +2,13 @@
  * ============================================================
  * LangChain 测试控制器
  * ============================================================
- * 该文件提供三个用于学习/验证 LangChain 的 HTTP 接口：
+ * 该文件提供用于学习/验证 LangChain 的 HTTP 接口：
  * 1. test：单轮问答，验证最基本的模型调用；
  * 2. chatTest：多轮对话，验证 System / Human / AI 消息上下文；
- * 3. promptTest：提示词模板，验证变量插值与角色定制。
+ * 3. promptTest：提示词模板，验证变量插值与角色定制；
+ * 4. chainTest / streamTest / batchTest：验证 LCEL 的一次性、流式与批量调用；
+ * 5. conversationChatTest：结合 MySQL 会话历史的非流式多轮对话；
+ * 6. langChainConversationChatStream：结合 MySQL 会话历史的 SSE 流式对话。
  *
  * 与其他控制器保持一致：
  * - 负责读取和校验请求参数；
@@ -22,7 +25,11 @@ import {
   askWithChain,
   streamWithChain,
   batchWithChain,
-} from '../ai/models/langchain'
+} from '../ai/models/langchain.js'
+// 非流式会话聊天直接复用该具名 Service；流式接口还负责会话存在性检查与历史持久化编排
+import { chatWithConversationLangChain } from '../services/chat.service.js'
+import * as conversationService from '../services/conversation.service.js'
+import * as chatService from '../services/chat.service.js'
 
 /**
  * LangChain 单轮问答测试。
@@ -340,6 +347,180 @@ export async function batchTest(req: Request, res: Response) {
     res.status(500).json({
       code: 500,
       message: 'LangChain 批量调用失败',
+    })
+  }
+}
+/**
+ * LangChain + MySQL 多轮对话测试（非流式）。
+ *
+ * 接口：POST /api/langchain/conversations/:id/chat
+ * 路径参数：id 为会话 ID
+ * 请求体：{ "content": "本次用户问题" }
+ * 成功响应：{ code: 200, message: 'LangChain 多轮对话成功', data: { answer } }
+ *
+ * 完整流程由 chatWithConversationLangChain 编排：读取最近历史 -> 保存用户消息 ->
+ * 调用 LangChain -> 保存 AI 回答。本控制器只负责校验参数与组织 HTTP 响应。
+ *
+ * @param req Express 请求对象，从 params 读取会话 ID、从 body 读取 content
+ * @param res Express 响应对象
+ */
+export async function conversationChatTest(req: Request, res: Response) {
+  try {
+    const conversationId = req.params.id
+    const { content } = req.body
+
+    // 路径参数与消息内容均在进入 Service 前校验，避免无效输入触发数据库操作
+    if (typeof conversationId !== 'string' || !conversationId.trim()) {
+      res.status(400).json({
+        code: 400,
+        message: 'conversationId 无效',
+      })
+      return
+    }
+
+    if (typeof content !== 'string' || !content.trim()) {
+      res.status(400).json({
+        code: 400,
+        message: 'content 不能为空',
+      })
+      return
+    }
+
+    const answer = await chatWithConversationLangChain(conversationId, content.trim())
+
+    res.json({
+      code: 200,
+      message: 'LangChain 多轮对话成功',
+      data: {
+        answer,
+      },
+    })
+  } catch (error) {
+    console.error('LangChain 多轮对话失败：', error)
+
+    res.status(500).json({
+      code: 500,
+      message: 'LangChain 多轮对话失败',
+    })
+  }
+}
+/**
+ * LangChain + MySQL 多轮流式对话（SSE）。
+ *
+ * 接口：POST /api/langchain/conversations/:id/chat/stream
+ * 路径参数：id 为会话 ID
+ * 请求体：{ "content": "本次用户问题" }
+ * 响应类型：text/event-stream
+ *
+ * 处理顺序：
+ * 1. 先用普通 JSON 响应完成参数与会话存在性校验；
+ * 2. 校验通过后再切换为 SSE 响应头，避免已写流之后又尝试返回 400/404 JSON；
+ * 3. 消费 Service 的异步生成器，把每个文本片段写成 data: {"content":"..."}；
+ * 4. 正常完成写 data: [DONE]，异常写 data: {"error":"..."}；
+ * 5. 客户端断开时通过 AbortController 取消模型流，Service 的 finally 会保存已生成内容。
+ *
+ * @param req Express 请求对象，从 params 读取会话 ID、从 body 读取 content
+ * @param res Express 响应对象（校验通过后切换为流式响应）
+ */
+export async function langChainConversationChatStream(req: Request, res: Response) {
+  const conversationId = req.params.id
+  // 使用可选链避免 body 缺失时直接读取 content 抛出异常
+  const content = req.body?.content
+
+  // 1. 参数校验：此阶段尚未设置 SSE 响应头，可以安全返回 JSON 错误
+  if (typeof conversationId !== 'string' || !conversationId.trim()) {
+    return res.status(400).json({
+      code: 400,
+      message: '会话 ID 不合法',
+      data: null,
+    })
+  }
+
+  if (typeof content !== 'string' || !content.trim()) {
+    return res.status(400).json({
+      code: 400,
+      message: '消息内容不能为空',
+      data: null,
+    })
+  }
+
+  try {
+    // 2. 开始流式生成前先检查会话是否存在，避免向无效会话写入消息
+    const conversation = await conversationService.getConversationById(conversationId)
+
+    if (!conversation) {
+      return res.status(404).json({
+        code: 404,
+        message: '会话不存在',
+        data: null,
+      })
+    }
+
+    // 3. 创建取消控制器：客户端关闭页面或停止请求时，中止后续模型流读取
+    const abortController = new AbortController()
+
+    res.on('close', () => {
+      // writableEnded 为 true 表示响应已正常结束，此时 close 不属于异常断开
+      if (!res.writableEnded) {
+        abortController.abort()
+      }
+    })
+
+    // 4. 设置 SSE 响应头。X-Accel-Buffering: no 用于禁止 Nginx 等反向代理缓冲，
+    // 确保每个 chunk 能尽快到达浏览器；flushHeaders 立即发送响应头建立流式连接
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
+    res.setHeader('Cache-Control', 'no-cache')
+    res.setHeader('Connection', 'keep-alive')
+    res.setHeader('X-Accel-Buffering', 'no')
+
+    res.flushHeaders()
+
+    // 5. 调用 LangChain 流式生成。Service 负责历史查询和消息落库，
+    // 控制器只负责把文本片段转换为 SSE 事件
+    try {
+      for await (const chunk of chatService.chatWithConversationLangChainStream(
+        conversationId,
+        content,
+        abortController.signal,
+      )) {
+        // 响应流已销毁说明连接不可用，继续 write 会抛错，因此立即停止
+        if (res.destroyed) break
+
+        // 每条 SSE 事件以空行结尾；JSON 序列化可避免换行、引号破坏协议格式
+        res.write(`data: ${JSON.stringify({ content: chunk })}\n\n`)
+      }
+
+      // 仅在连接仍可用时写入结束标记并关闭响应
+      if (!res.destroyed) {
+        res.write('data: [DONE]\n\n')
+        res.end()
+      }
+    } catch (error) {
+      // 客户端主动取消导致的异常无需再写错误事件，Service 已在 finally 保留部分内容
+      if (abortController.signal.aborted) {
+        return
+      }
+
+      console.error('LangChain 流式对话失败：', error)
+
+      // 非取消异常且连接仍可用时，以 SSE error 数据通知前端，再结束响应
+      if (!res.destroyed && !res.writableEnded) {
+        res.write(
+          `data: ${JSON.stringify({
+            error: 'AI 生成失败，请稍后重试',
+          })}\n\n`,
+        )
+        res.end()
+      }
+    }
+  } catch (error) {
+    // 外层 catch 主要处理会话查询等 SSE 建立前的异常，因此仍返回统一 JSON 错误体
+    console.error('LangChain 会话检查失败：', error)
+
+    return res.status(500).json({
+      code: 500,
+      message: '服务器内部错误',
+      data: null,
     })
   }
 }

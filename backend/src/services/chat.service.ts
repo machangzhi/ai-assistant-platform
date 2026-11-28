@@ -5,13 +5,18 @@
  * - chatWithAI：一次性回答（自动附加系统提示词）；
  * - chatWithAIStream：流式回答（自动附加系统提示词）；
  * - chatWithConversation：按会话持久化的流式回答，
- *   负责保存用户消息、读取历史上下文、流式生成并最终落库 AI 回答。
+ *   负责保存用户消息、读取历史上下文、流式生成并最终落库 AI 回答；
+ * - chatWithConversationLangChain：使用 LangChain 和 MySQL 历史完成非流式多轮对话；
+ * - chatWithConversationLangChainStream：LangChain 版的持久化流式对话，
+ *   与前端当前使用的 /api/langchain/conversations/:id/chat/stream 接口对应。
  *
  * 分层说明：本层不应直接写 HTTP 细节（res/req），只处理业务数据。
  */
 
 import { callDeepSeek, streamDeepSeek } from '../ai/models/deepseek.js'
 import * as messageService from './message.service.js'
+// LangChain 版模型调用：负责把历史记录转换成消息对象，并提供非流式/流式两种生成方式
+import { chatWithHistory, streamChatWithHistory } from '../ai/models/langchain'
 
 /**
  * 对话消息结构（与模型接口保持一致）
@@ -129,6 +134,133 @@ export async function* chatWithConversation(
       yield chunk
     }
   } finally {
+    if (answer.trim()) {
+      await messageService.createMessage({
+        conversationId,
+        role: 'assistant',
+        content: answer,
+      })
+    }
+  }
+}
+/**
+ * 使用 LangChain + MySQL 历史消息进行非流式多轮对话。
+ *
+ * 执行顺序特意设计为"先读历史，再保存当前用户消息"：
+ * 1. getRecentMessages 读取的是本次问题之前的最近 20 条消息；
+ * 2. 当前 content 作为独立的 human 变量传给模型；
+ * 3. 这样历史插槽与本次问题不会重复包含同一条用户消息。
+ *
+ * 持久化策略：
+ * - 用户消息在调用模型前保存，确保模型失败时仍能保留用户输入；
+ * - AI 回答只在完整生成成功后保存，因此失败时不会写入半截回答。
+ *
+ * @param conversationId 会话 ID，用于查询和写入 messages 表
+ * @param content 本次用户输入
+ * @returns 完整 AI 回答文本
+ * @throws 当 content 为空白或数据库/模型调用失败时抛出异常
+ */
+export async function chatWithConversationLangChain(
+  conversationId: string,
+  content: string,
+): Promise<string> {
+  if (!content.trim()) {
+    throw new Error('消息内容不能为空')
+  }
+
+  // 1. 从 MySQL 获取最近 20 条历史消息；此时还未保存本次问题，避免上下文重复
+  const recentMessages = await messageService.getRecentMessages(conversationId, 20)
+
+  // 2. 转换成 LangChain 所需的消息格式。
+  // 数据库理论上只存 user/assistant，这里再次过滤可保证模型不会收到 system 等其他角色；
+  // 同时去掉 id、conversation_id、created_at 等模型不需要的字段。
+  const history = recentMessages
+    .filter((item) => {
+      return item.role === 'user' || item.role === 'assistant'
+    })
+    .map((item) => ({
+      role: item.role as 'user' | 'assistant',
+      content: item.content,
+    }))
+
+  // 3. 保存本次用户消息；它会在下一次请求时成为历史上下文的一部分
+  await messageService.createMessage({
+    conversationId,
+    role: 'user',
+    content,
+  })
+
+  // 4. 将历史消息和当前问题交给 LangChain，等待完整回答生成
+  const answer = await chatWithHistory(history, content)
+
+  // 5. 非流式场景下回答已完整，直接作为一条 assistant 消息落库
+  await messageService.createMessage({
+    conversationId,
+    role: 'assistant',
+    content: answer,
+  })
+
+  return answer
+}
+
+/**
+ * LangChain + MySQL 多轮流式对话（持久化）。
+ *
+ * 与非流式版本一样，先读取旧历史、再保存当前用户消息，避免本次问题重复进入上下文。
+ * 随后逐块消费 streamChatWithHistory：
+ * - chunk 立即 yield 给控制器，控制器实时写入 SSE；
+ * - answer 在 Service 内累积，用于最终保存完整 assistant 消息。
+ *
+ * finally 落库的意义：
+ * - 正常结束时保存完整回答；
+ * - 用户中途停止或网络异常时，仍保留已经生成的部分内容；
+ * - 若一个字符都未生成，则不写入空消息。
+ *
+ * @param conversationId 会话 ID
+ * @param content 本次用户输入
+ * @param signal 可选取消信号，由控制器在客户端断开时触发
+ * @yields AI 回答的增量文本片段
+ */
+export async function* chatWithConversationLangChainStream(
+  conversationId: string,
+  content: string,
+  signal?: AbortSignal,
+) {
+  if (!content.trim()) {
+    throw new Error('消息内容不能为空')
+  }
+
+  // 1. 查询本次问题之前的最近 20 条历史消息，作为模型上下文窗口
+  const recentMessages = await messageService.getRecentMessages(conversationId, 20)
+
+  // 2. 只保留模型需要的 role/content，并限制为 user/assistant 两种角色
+  const history = recentMessages
+    .filter((item) => {
+      return item.role === 'user' || item.role === 'assistant'
+    })
+    .map((item) => ({
+      role: item.role as 'user' | 'assistant',
+      content: item.content,
+    }))
+
+  // 3. 在模型调用前保存当前用户消息；下次对话会把它包含在历史中
+  await messageService.createMessage({
+    conversationId,
+    role: 'user',
+    content,
+  })
+
+  // 4. answer 用于聚合所有增量片段，chunk 则实时交给调用方
+  let answer = ''
+
+  try {
+    for await (const chunk of streamChatWithHistory(history, content, signal)) {
+      answer += chunk
+      yield chunk
+    }
+  } finally {
+    // 5. 无论正常完成、用户取消还是生成异常，只要有内容就保存；
+    // 这样前端看到的部分回答与下次请求读取到的历史保持一致
     if (answer.trim()) {
       await messageService.createMessage({
         conversationId,

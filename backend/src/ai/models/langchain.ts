@@ -2,24 +2,29 @@
  * ============================================================
  * LangChain 模型封装（DeepSeek）
  * ============================================================
- * 该文件用于演示如何通过 LangChain.js 调用 DeepSeek，包含六种典型用法：
+ * 该文件用于演示如何通过 LangChain.js 调用 DeepSeek，包含八种典型用法：
  * 1. askWithLangChain：直接传入字符串，适合单轮问答；
  * 2. chatWithLangChain：传入 System / Human / AI 消息数组，适合多轮对话；
  * 3. askWithPromptTemplate：使用提示词模板，把角色、问题等变量与模板分离；
  * 4. askWithChain：用 LCEL .pipe() 组装 模板→模型→解析器 的一次性调用链；
  * 5. streamWithChain：用 LCEL 的 chain.stream 实现流式（逐块）输出；
- * 6. batchWithChain：用 LCEL 的 chain.batch 一次并发处理多个问题。
+ * 6. batchWithChain：用 LCEL 的 chain.batch 一次并发处理多个问题；
+ * 7. chatWithHistory：通过 MessagesPlaceholder 注入历史消息，完成非流式多轮对话；
+ * 8. streamChatWithHistory：在历史上下文基础上流式输出，并支持 AbortSignal 取消。
  *
  * 说明：
  * - DeepSeek 提供 OpenAI 兼容接口，因此这里复用 @langchain/openai 的 ChatOpenAI，
  *   只需要把 baseURL 指向 DeepSeek，并复用项目已有的 aiConfig 配置；
- * - 该模块目前主要用于学习/验证 LangChain 能力，尚未接入正式聊天流程；
+ * - 前面的 test/chain/stream/batch 函数主要用于学习和验证 LangChain 能力；
+ *   chatWithHistory 与 streamChatWithHistory 已接入带 MySQL 持久化的会话聊天流程；
  * - 与 src/ai/models/deepseek.ts 的手写 fetch 方案相比，LangChain 负责消息结构、
  *   提示词模板和模型调用封装，业务代码更聚焦于"传什么消息、拿什么结果"。
  */
 
 import { ChatOpenAI } from '@langchain/openai'
-import { ChatPromptTemplate } from '@langchain/core/prompts'
+// MessagesPlaceholder 是提示词中的"消息数组插槽"：invoke 时会把整个历史消息列表
+// 原样展开到该位置，而不是把多条历史拼成一段普通字符串
+import { ChatPromptTemplate, MessagesPlaceholder } from '@langchain/core/prompts'
 // 输出解析器：从模型返回的 AIMessage 中自动提取纯文本 content，供 LCEL 链路使用
 import { StringOutputParser } from '@langchain/core/output_parsers'
 import { aiConfig } from '../../config/ai.config'
@@ -249,4 +254,124 @@ export async function batchWithChain(questions: string[], maxConcurrency = 3) {
   )
 
   return results
+}
+/**
+ * 会话历史消息的最小结构。
+ *
+ * Service 层会先从数据库记录中过滤出 user / assistant 两种角色，再传入本模块；
+ * system 提示词由提示词模板统一提供，因此这里不接收 system 角色。
+ */
+interface HistoryMessage {
+  role: 'user' | 'assistant'
+  content: string
+}
+
+/**
+ * 使用 LangChain 和完整历史消息进行非流式多轮对话。
+ *
+ * 提示词结构为：
+ *   system 固定角色设定 -> history 历史消息插槽 -> human 本次问题
+ *
+ * MessagesPlaceholder('history') 与普通 {question} 变量的区别：
+ * - 普通变量最终只替换一段文本；
+ * - MessagesPlaceholder 会接收 BaseMessage[]，并把每条消息按原角色展开到上下文中，
+ *   让模型明确区分"用户之前说过什么"和"助手之前回答过什么"。
+ *
+ * 注意：调用方传入的 history 不应包含本次 question，否则本次问题会在末尾重复出现。
+ *
+ * @param history 当前问题之前的历史消息，按时间正序排列
+ * @param question 本次用户问题
+ * @returns 模型生成的完整纯文本回答
+ */
+export async function chatWithHistory(
+  history: HistoryMessage[],
+  question: string,
+): Promise<string> {
+  const promptTemplate = ChatPromptTemplate.fromMessages([
+    ['system', '你是一名专业的 Vue 开发工程师，请结合完整对话历史，用中文回答。'],
+    new MessagesPlaceholder('history'),
+    ['human', '{question}'],
+  ])
+
+  // 先把数据库的 role/content 结构转换为 LangChain 的消息实例，再填充模板。
+  // HumanMessage 与 AIMessage 会保留各自角色，供模型构建多轮上下文。
+  const messages = await promptTemplate.invoke({
+    history: history.map((item) => {
+      if (item.role === 'user') {
+        return new HumanMessage(item.content)
+      }
+
+      return new AIMessage(item.content)
+    }),
+    question,
+  })
+
+  // 非流式 invoke 会等待模型生成完毕后返回完整 AIMessage
+  const result = await langChainModel.invoke(messages)
+
+  // 常规聊天响应的 content 是字符串，可直接返回
+  if (typeof result.content === 'string') {
+    return result.content
+  }
+
+  // 兼容内容块数组：文本块原样保留，其他结构化块序列化后拼接，
+  // 确保 Service 层始终拿到可落库的 string
+  return result.content
+    .map((item) => {
+      return typeof item === 'string' ? item : JSON.stringify(item)
+    })
+    .join('')
+}
+
+/**
+ * 使用历史消息进行 LCEL 流式对话。
+ *
+ * 与 chatWithHistory 使用相同的提示词结构，但改用：
+ *   promptTemplate -> langChainModel -> StringOutputParser
+ * 组装的 chain.stream。每生成一小段文本就 yield 给调用方，Service 层同时负责：
+ * 1. 把片段透传给控制器写入 SSE；
+ * 2. 累积完整回答，最终保存到 MySQL。
+ *
+ * @param history 当前问题之前的历史消息，按时间正序排列
+ * @param question 本次用户问题
+ * @param signal 可选取消信号；客户端断开时由控制器触发，LangChain 会中止模型请求
+ * @yields 模型逐块生成的文本片段
+ */
+export async function* streamChatWithHistory(
+  history: HistoryMessage[],
+  question: string,
+  signal?: AbortSignal,
+) {
+  const promptTemplate = ChatPromptTemplate.fromMessages([
+    ['system', '你是一名专业的 Vue 开发工程师，请结合完整对话历史，用中文回答。'],
+    new MessagesPlaceholder('history'),
+    ['human', '{question}'],
+  ])
+
+  // StringOutputParser 将模型输出的 AIMessageChunk 转成纯文本片段，
+  // 使下游无需了解 LangChain 消息对象的内部结构
+  const chain = promptTemplate.pipe(langChainModel).pipe(new StringOutputParser())
+
+  // stream 第一个参数是模板变量，第二个参数是运行时配置。
+  // signal 放在运行时配置中，可沿 LCEL 链传递到底层模型请求，实现取消生成。
+  const stream = await chain.stream(
+    {
+      history: history.map((item) => {
+        if (item.role === 'user') {
+          return new HumanMessage(item.content)
+        }
+
+        return new AIMessage(item.content)
+      }),
+      question,
+    },
+    {
+      signal,
+    },
+  )
+
+  // 异步迭代模型流；每次只产出一个增量片段，不在这里做持久化或 HTTP 写入
+  for await (const chunk of stream) {
+    yield chunk
+  }
 }
