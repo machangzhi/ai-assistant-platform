@@ -214,19 +214,21 @@ export async function* streamWithChain(question: string, role = 'Vue') {
 }
 
 /**
- * 使用 LCEL 批量处理问题：一次请求回答多个问题。
+ * 使用 LCEL 批量处理问题：一次请求并发回答多个问题。
  *
  * chain.batch 接收一个"输入数组"，对每个输入独立跑一遍完整链路：
- * - 内部会并发调用模型（LangChain 控制并发数，默认有限流）；
- * - 返回结果数组，顺序与输入数组一一对应。
+ * - 内部会并发调用模型，结果数组顺序与输入数组一一对应；
+ * - 第二个参数是可选配置对象，其中 maxConcurrency 控制同时发起的最大请求数，
+ *   避免一次性并发过多请求压垮模型服务或触发限流。
  *
  * 适用场景：批量问答、批量翻译、批量摘要等"同一模板、多组变量"的任务。
  * 注意：这里模板写死了 system 角色（Vue 专家、一句话回答），变量只有 question。
  *
  * @param questions 问题字符串数组
+ * @param maxConcurrency 最大并发数，默认 3；由控制器校验为 1-5 的整数后传入
  * @returns 与输入顺序对应的回答数组（string[]）
  */
-export async function batchWithChain(questions: string[]) {
+export async function batchWithChain(questions: string[], maxConcurrency = 3) {
   // 批量场景下模板固定：Vue 专家，每个问题用一句话回答
   const promptTemplate = ChatPromptTemplate.fromMessages([
     ['system', '你是一名专业的 Vue 开发工程师，请用一句话回答。'],
@@ -235,11 +237,15 @@ export async function batchWithChain(questions: string[]) {
 
   const chain = promptTemplate.pipe(langChainModel).pipe(new StringOutputParser())
 
-  // batch 接收一个变量对象数组，每个元素对应一次独立的链路执行
+  // batch 第一个参数是变量对象数组，每个元素对应一次独立的链路执行；
+  // 第二个参数 { maxConcurrency } 限制并发度，LangChain 会按批次排队执行
   const results = await chain.batch(
     questions.map((question) => ({
       question,
     })),
+    {
+      maxConcurrency,
+    },
   )
 
   return results

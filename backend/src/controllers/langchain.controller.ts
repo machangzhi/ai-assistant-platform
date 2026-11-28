@@ -280,8 +280,10 @@ export async function streamTest(req: Request, res: Response) {
  * LCEL 批量调用测试。
  *
  * 接口：POST /api/langchain/batch-test
- * 请求体：{ "questions": ["问题1", "问题2", ...] }
- * 限制：questions 必须是 1-10 个非空字符串组成的数组（防止一次性刷爆模型并发）
+ * 请求体：{ "questions": ["问题1", ...], "maxConcurrency": 可选整数 }
+ * 限制：
+ * - questions 必须是 1-10 个非空字符串组成的数组（防止一次刷爆模型并发）；
+ * - maxConcurrency 可选，必须是 1-5 之间的整数，缺省为 3，控制模型并发请求数。
  * 成功响应：{ code: 200, message: 'LangChain 批量调用成功', data: { results } }
  *
  * 底层调用 chain.batch，返回的 results 顺序与 questions 一一对应。
@@ -307,8 +309,23 @@ export async function batchTest(req: Request, res: Response) {
       return
     }
 
-    // 统一 trim 后交给模型层批量处理，结果顺序与输入一致
-    const results = await batchWithChain(questions.map((item: string) => item.trim()))
+    // 读取可选的并发度配置，缺省为 3；与模型层 batchWithChain 的默认值保持一致
+    const { maxConcurrency = 3 } = req.body
+
+    // 并发度边界校验：必须是整数且在 1-5 之间，上限用于保护模型服务不被打爆
+    if (!Number.isInteger(maxConcurrency) || maxConcurrency < 1 || maxConcurrency > 5) {
+      res.status(400).json({
+        code: 400,
+        message: 'maxConcurrency 必须是 1-5 之间的整数',
+      })
+      return
+    }
+
+    // 统一 trim 后交给模型层批量处理，第二个参数控制并发数，结果顺序与输入一致
+    const results = await batchWithChain(
+      questions.map((item: string) => item.trim()),
+      maxConcurrency,
+    )
 
     res.json({
       code: 200,
