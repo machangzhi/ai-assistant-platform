@@ -25,6 +25,7 @@ import chatRoutes from './routes/chat.routes.js'
 import databaseRoutes from './routes/database.routes.js'
 import conversationRoutes from './routes/conversation.routes.js'
 import messageRoutes from './routes/message.routes.js'
+import langchainRoutes from './routes/langchain.routes.js'
 import { errorHandler } from './middlewares/error.middleware.js'
 
 // 创建 Express 应用实例（后续所有中间件与路由都挂载到该实例上）
@@ -79,7 +80,9 @@ app.use('/api/database', databaseRoutes)
 app.use('/api/conversations', messageRoutes)
 // 会话模块：/api/conversations（会话增删改查 + 会话内流式聊天）
 app.use('/api/conversations', conversationRoutes)
-
+// LangChain 测试模块：/api/langchain
+// 包含单轮问答 /test、多轮对话 /chat-test、提示词模板 /prompt-test 三个学习用接口
+app.use('/api/langchain', langchainRoutes)
 /**
  * 全局错误处理中间件
  * 必须放在所有路由之后注册，否则无法捕获前面路由抛出的异常。
