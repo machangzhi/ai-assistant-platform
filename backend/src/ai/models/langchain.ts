@@ -2,10 +2,13 @@
  * ============================================================
  * LangChain 模型封装（DeepSeek）
  * ============================================================
- * 该文件用于演示如何通过 LangChain.js 调用 DeepSeek，包含三种典型用法：
+ * 该文件用于演示如何通过 LangChain.js 调用 DeepSeek，包含六种典型用法：
  * 1. askWithLangChain：直接传入字符串，适合单轮问答；
  * 2. chatWithLangChain：传入 System / Human / AI 消息数组，适合多轮对话；
- * 3. askWithPromptTemplate：使用提示词模板，把角色、问题等变量与模板分离。
+ * 3. askWithPromptTemplate：使用提示词模板，把角色、问题等变量与模板分离；
+ * 4. askWithChain：用 LCEL .pipe() 组装 模板→模型→解析器 的一次性调用链；
+ * 5. streamWithChain：用 LCEL 的 chain.stream 实现流式（逐块）输出；
+ * 6. batchWithChain：用 LCEL 的 chain.batch 一次并发处理多个问题。
  *
  * 说明：
  * - DeepSeek 提供 OpenAI 兼容接口，因此这里复用 @langchain/openai 的 ChatOpenAI，
@@ -17,6 +20,8 @@
 
 import { ChatOpenAI } from '@langchain/openai'
 import { ChatPromptTemplate } from '@langchain/core/prompts'
+// 输出解析器：从模型返回的 AIMessage 中自动提取纯文本 content，供 LCEL 链路使用
+import { StringOutputParser } from '@langchain/core/output_parsers'
 import { aiConfig } from '../../config/ai.config'
 import { SystemMessage, HumanMessage, AIMessage } from '@langchain/core/messages'
 
@@ -129,4 +134,113 @@ export async function askWithPromptTemplate(question: string, role = 'Vue') {
   const result = await langChainModel.invoke(messages)
 
   return result.content
+}
+/**
+ * 使用 LCEL（LangChain Expression Language）构建调用链：一次性问答。
+ *
+ * LCEL 核心思想是用 `.pipe()` 把多个步骤"串"成一条可复用的链，
+ * 每一步接收上一步的输出作为输入，形成声明式的数据流水线：
+ *
+ *   promptTemplate  ->  langChainModel  ->  StringOutputParser
+ *   (填变量)            (调模型)            (提取纯文本)
+ *
+ * 与 askWithPromptTemplate 的区别：
+ * - 之前需要手动"先 invoke 模板，再 invoke 模型，再取 content"；
+ * - LCEL 把这些步骤组装成 chain，调用方只需 `chain.invoke(变量)` 即可。
+ *
+ * StringOutputParser 的作用：
+ * - 模型返回的是 AIMessage 对象（含 content、usage 等字段）；
+ * - 该 Parser 自动从中抽取纯文本字符串，省去手动判空和类型转换。
+ *
+ * @param question 用户问题
+ * @param role 模型扮演的技术角色，默认 Vue
+ * @returns 模型生成的纯文本回答
+ */
+export async function askWithChain(question: string, role = 'Vue'): Promise<string> {
+  // 1. 定义提示词模板：{role} 和 {question} 是后续 invoke 时要填充的变量
+  const promptTemplate = ChatPromptTemplate.fromMessages([
+    ['system', '你是一名专业的 {role} 开发工程师，请使用中文回答。'],
+    ['human', '{question}'],
+  ])
+
+  // 2. 使用 LCEL 组合 Chain：模板 -> 模型 -> 输出解析器
+  //    .pipe() 返回一个新的 Runnable，可继续 .pipe() 或直接 invoke
+  const chain = promptTemplate.pipe(langChainModel).pipe(new StringOutputParser())
+
+  // 3. 执行 Chain：一次性把变量对象传入，整条链路自动跑完，得到最终字符串
+  const answer = await chain.invoke({
+    role,
+    question,
+  })
+
+  return answer
+}
+
+/**
+ * 使用 LCEL 实现流式输出：逐块（chunk）返回模型生成内容。
+ *
+ * 与 askWithChain 的区别：
+ * - askWithChain 用 invoke，等模型全部生成完才返回完整答案；
+ * - 这里用 chain.stream，返回一个 AsyncIterable，每来一块就 yield 一块，
+ *   控制器层据此以 SSE（text/event-stream）推给前端，实现"打字机"效果。
+ *
+ * 函数声明为 `async function*`（异步生成器）：
+ * - 返回的是 AsyncGenerator，调用方用 `for await...of` 迭代；
+ * - 这里只是把 LangChain 的 stream 透传出去，方便控制器专注 SSE 协议组装。
+ *
+ * @param question 用户问题
+ * @param role 模型扮演的技术角色，默认 Vue
+ * @yields 模型逐块生成的文本片段（string）
+ */
+export async function* streamWithChain(question: string, role = 'Vue') {
+  // 复用与 askWithChain 相同的模板与链路结构
+  const promptTemplate = ChatPromptTemplate.fromMessages([
+    ['system', '你是一名专业的 {role} 开发工程师，请使用中文回答。'],
+    ['human', '{question}'],
+  ])
+
+  const chain = promptTemplate.pipe(langChainModel).pipe(new StringOutputParser())
+
+  // chain.stream 返回异步迭代器；StringOutputParser 保证每个 chunk 是字符串
+  const stream = await chain.stream({
+    role,
+    question,
+  })
+
+  // 逐个把生成片段 yield 出去，控制器收到后写入 SSE 响应流
+  for await (const chunk of stream) {
+    yield chunk
+  }
+}
+
+/**
+ * 使用 LCEL 批量处理问题：一次请求回答多个问题。
+ *
+ * chain.batch 接收一个"输入数组"，对每个输入独立跑一遍完整链路：
+ * - 内部会并发调用模型（LangChain 控制并发数，默认有限流）；
+ * - 返回结果数组，顺序与输入数组一一对应。
+ *
+ * 适用场景：批量问答、批量翻译、批量摘要等"同一模板、多组变量"的任务。
+ * 注意：这里模板写死了 system 角色（Vue 专家、一句话回答），变量只有 question。
+ *
+ * @param questions 问题字符串数组
+ * @returns 与输入顺序对应的回答数组（string[]）
+ */
+export async function batchWithChain(questions: string[]) {
+  // 批量场景下模板固定：Vue 专家，每个问题用一句话回答
+  const promptTemplate = ChatPromptTemplate.fromMessages([
+    ['system', '你是一名专业的 Vue 开发工程师，请用一句话回答。'],
+    ['human', '{question}'],
+  ])
+
+  const chain = promptTemplate.pipe(langChainModel).pipe(new StringOutputParser())
+
+  // batch 接收一个变量对象数组，每个元素对应一次独立的链路执行
+  const results = await chain.batch(
+    questions.map((question) => ({
+      question,
+    })),
+  )
+
+  return results
 }

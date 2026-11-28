@@ -15,7 +15,14 @@
  */
 
 import type { Request, Response } from 'express'
-import { askWithLangChain, chatWithLangChain, askWithPromptTemplate } from '../ai/models/langchain'
+import {
+  askWithLangChain,
+  chatWithLangChain,
+  askWithPromptTemplate,
+  askWithChain,
+  streamWithChain,
+  batchWithChain,
+} from '../ai/models/langchain'
 
 /**
  * LangChain 单轮问答测试。
@@ -132,6 +139,190 @@ export async function promptTest(req: Request, res: Response) {
     res.status(500).json({
       code: 500,
       message: 'Prompt Template 调用失败',
+    })
+  }
+}
+/**
+ * LCEL Chain 一次性调用测试。
+ *
+ * 接口：POST /api/langchain/chain-test
+ * 请求体：{ "question": "你的问题", "role": "可选，技术角色，默认 Vue" }
+ * 成功响应：{ code: 200, message: 'LCEL Chain 调用成功', data: { answer } }
+ *
+ * 与 promptTest 的区别：
+ * - 底层使用 LCEL 组装的 chain（模板 -> 模型 -> StringOutputParser），
+ *   控制器无需手动处理 AIMessage，直接拿到字符串答案。
+ *
+ * @param req Express 请求对象，从 body 读取 question 与可选 role
+ * @param res Express 响应对象
+ */
+export async function chainTest(req: Request, res: Response) {
+  try {
+    const { question, role } = req.body
+
+    if (typeof question !== 'string' || !question.trim()) {
+      res.status(400).json({
+        code: 400,
+        message: 'question 不能为空',
+      })
+      return
+    }
+
+    const answer = await askWithChain(
+      question.trim(),
+      typeof role === 'string' && role.trim() ? role.trim() : 'Vue',
+    )
+
+    res.json({
+      code: 200,
+      message: 'LCEL Chain 调用成功',
+      data: { answer },
+    })
+  } catch (error) {
+    console.error('LCEL Chain 调用失败：', error)
+
+    res.status(500).json({
+      code: 500,
+      message: 'LCEL Chain 调用失败',
+    })
+  }
+}
+/**
+ * LCEL 流式输出测试（SSE）。
+ *
+ * 接口：POST /api/langchain/stream-test
+ * 请求体：{ "question": "你的问题", "role": "可选，技术角色，默认 Vue" }
+ * 响应类型：text/event-stream
+ *
+ * 与 deepseek.ts 手写 SSE 的区别：
+ * - 这里不再手动解析 fetch 的 ReadableStream，而是消费 LangChain chain.stream
+ *   返回的异步迭代器，每来一个 chunk 就按 SSE 协议写一行 `data: {...}\n\n`；
+ * - 结束时写 `data: [DONE]\n\n`，异常时写 `data: {"error":...}\n\n`，
+ *   前端可复用既有的 SSE 解析逻辑。
+ *
+ * 取消机制：
+ * - 使用 AbortController 监听客户端断开（res 'close' 事件），
+ *   一旦断开就 abort，停止继续读取模型流，避免浪费 token。
+ *
+ * @param req Express 请求对象，从 body 读取 question 与可选 role
+ * @param res Express 响应对象（以流式方式写入）
+ */
+export async function streamTest(req: Request, res: Response) {
+  const { question, role } = req.body
+
+  if (typeof question !== 'string' || !question.trim()) {
+    res.status(400).json({
+      code: 400,
+      message: 'question 不能为空',
+    })
+    return
+  }
+
+  // AbortController 用于在客户端断开连接时中止后续的模型流式读取
+  const abortController = new AbortController()
+
+  // 监听响应流关闭：客户端主动断开（如关闭页面、取消请求）时触发 close；
+  // 若此时响应尚未结束，则标记 abort，循环里检测到后会停止读取模型流
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      abortController.abort()
+    }
+  })
+
+  // 设置 SSE 必备响应头：
+  // - Content-Type: text/event-stream 告知浏览器按 SSE 解析；
+  // - Cache-Control: no-cache 防止代理/浏览器缓存流内容；
+  // - Connection: keep-alive 保持长连接；
+  // flushHeaders 立即把头发送出去，让前端进入流式接收状态
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8')
+  res.setHeader('Cache-Control', 'no-cache')
+  res.setHeader('Connection', 'keep-alive')
+  res.flushHeaders()
+
+  try {
+    // 获取 LCEL 流式异步迭代器（未真正开始消耗，迭代时才逐块拉取）
+    const stream = streamWithChain(
+      question.trim(),
+      typeof role === 'string' && role.trim() ? role.trim() : 'Vue',
+    )
+
+    // 逐块消费模型输出：每个 chunk 是一小段文本，按 SSE 协议写入响应
+    for await (const chunk of stream) {
+      // 客户端已断开则停止，避免继续向已关闭的流写入
+      if (abortController.signal.aborted) break
+
+      // SSE 数据行格式：data: <JSON>\n\n（空行表示一条事件结束）
+      res.write(`data: ${JSON.stringify({ content: chunk })}\n\n`)
+    }
+
+    // 正常结束（非客户端中断）时写入 [DONE] 结束标记并关闭响应
+    if (!abortController.signal.aborted) {
+      res.write('data: [DONE]\n\n')
+      res.end()
+    }
+  } catch (error) {
+    // 若是客户端主动 abort 导致的异常，直接静默返回，不再向已关闭的流写数据
+    if (abortController.signal.aborted) return
+
+    console.error('LangChain 流式调用失败：', error)
+
+    // 异常同样走 SSE 事件：写一条 error 数据后结束响应
+    res.write(
+      `data: ${JSON.stringify({
+        error: 'LangChain 流式调用失败',
+      })}\n\n`,
+    )
+
+    res.end()
+  }
+}
+/**
+ * LCEL 批量调用测试。
+ *
+ * 接口：POST /api/langchain/batch-test
+ * 请求体：{ "questions": ["问题1", "问题2", ...] }
+ * 限制：questions 必须是 1-10 个非空字符串组成的数组（防止一次性刷爆模型并发）
+ * 成功响应：{ code: 200, message: 'LangChain 批量调用成功', data: { results } }
+ *
+ * 底层调用 chain.batch，返回的 results 顺序与 questions 一一对应。
+ *
+ * @param req Express 请求对象，从 body 读取 questions 数组
+ * @param res Express 响应对象
+ */
+export async function batchTest(req: Request, res: Response) {
+  try {
+    const { questions } = req.body
+
+    // 入参边界校验：必须是数组、长度 1-10、每个元素都是非空字符串
+    if (
+      !Array.isArray(questions) ||
+      questions.length === 0 ||
+      questions.length > 10 ||
+      !questions.every((item) => typeof item === 'string' && item.trim())
+    ) {
+      res.status(400).json({
+        code: 400,
+        message: 'questions 必须是 1-10 个非空字符串组成的数组',
+      })
+      return
+    }
+
+    // 统一 trim 后交给模型层批量处理，结果顺序与输入一致
+    const results = await batchWithChain(questions.map((item: string) => item.trim()))
+
+    res.json({
+      code: 200,
+      message: 'LangChain 批量调用成功',
+      data: {
+        results,
+      },
+    })
+  } catch (error) {
+    console.error('LangChain 批量调用失败：', error)
+
+    res.status(500).json({
+      code: 500,
+      message: 'LangChain 批量调用失败',
     })
   }
 }
