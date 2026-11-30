@@ -8,7 +8,9 @@
  * 3. promptTest：提示词模板，验证变量插值与角色定制；
  * 4. chainTest / streamTest / batchTest：验证 LCEL 的一次性、流式与批量调用；
  * 5. conversationChatTest：结合 MySQL 会话历史的非流式多轮对话；
- * 6. langChainConversationChatStream：结合 MySQL 会话历史的 SSE 流式对话。
+ * 6. langChainConversationChatStream：结合 MySQL 会话历史的 SSE 流式对话；
+ * 7. calculatorTest / toolCallingTest / executeToolTest / toolAnswerTest：
+ *    验证 LangChain Tools 的工具定义、调用识别、手动执行与完整调用闭环。
  *
  * 与其他控制器保持一致：
  * - 负责读取和校验请求参数；
@@ -18,6 +20,7 @@
  */
 
 import type { Request, Response } from 'express'
+// 基础 / LCEL / 批量的模型调用能力
 import {
   askWithLangChain,
   chatWithLangChain,
@@ -25,11 +28,17 @@ import {
   askWithChain,
   streamWithChain,
   batchWithChain,
+  // 工具调用相关：分别对应"仅识别""只执行""执行后交还模型生成回答"三个学习阶段
+  testToolCalling,
+  executeToolCalls,
+  executeToolAndGetAnswer,
 } from '../ai/models/langchain.js'
 // 非流式会话聊天直接复用该具名 Service；流式接口还负责会话存在性检查与历史持久化编排
 import { chatWithConversationLangChain } from '../services/chat.service.js'
 import * as conversationService from '../services/conversation.service.js'
 import * as chatService from '../services/chat.service.js'
+// 直接调用工具的自测函数，用于在接入模型前验证工具本身
+import { testCalculator } from '../ai/tools/calculator.js'
 
 /**
  * LangChain 单轮问答测试。
@@ -521,6 +530,167 @@ export async function langChainConversationChatStream(req: Request, res: Respons
       code: 500,
       message: '服务器内部错误',
       data: null,
+    })
+  }
+}
+/**
+ * 测试计算器工具（直接调用，不经过模型）。
+ *
+ * 接口：GET /api/langchain/calculator-test
+ * 请求体：无
+ * 成功响应：{ code: 200, message: '计算器执行成功', data: { result } }
+ *
+ * 用途：在接入模型之前，先验证工具本身的计算逻辑与 Zod 参数校验是否正常。
+ *
+ * @param req Express 请求对象（当前接口无需读取参数）
+ * @param res Express 响应对象
+ */
+export async function calculatorTest(req: Request, res: Response) {
+  try {
+    const result = await testCalculator()
+
+    return res.json({
+      code: 200,
+      message: '计算器执行成功',
+      data: {
+        result,
+      },
+    })
+  } catch (error) {
+    console.error('计算器执行失败：', error)
+
+    return res.status(500).json({
+      code: 500,
+      message: '计算器执行失败',
+      data: null,
+    })
+  }
+}
+/**
+ * 测试 AI 是否会识别并请求工具调用（不执行工具）。
+ *
+ * 接口：POST /api/langchain/tool-calling-test
+ * 请求体：{ "question": "128 乘以 256 等于多少" }
+ * 成功响应：{ code: 200, message: '工具调用识别成功', data: { content, toolCalls } }
+ *
+ * 观察重点：data.toolCalls 中是否出现 calculator 及其参数，
+ * 用于验证 bindTools 后模型能否正确判断"该用哪个工具、传什么参数"。
+ *
+ * @param req Express 请求对象，从 body 读取 question
+ * @param res Express 响应对象
+ */
+export async function toolCallingTest(req: Request, res: Response) {
+  try {
+    const { question } = req.body
+
+    // 入参边界校验：必须是字符串且去除首尾空白后非空
+    if (typeof question !== 'string' || !question.trim()) {
+      return res.status(400).json({
+        code: 400,
+        message: '问题不能为空',
+        data: null,
+      })
+    }
+
+    const result = await testToolCalling(question)
+
+    return res.json({
+      code: 200,
+      message: '工具调用识别成功',
+      data: result,
+    })
+  } catch (error) {
+    console.error('工具调用识别失败：', error)
+
+    return res.status(500).json({
+      code: 500,
+      message: '工具调用识别失败',
+      data: null,
+    })
+  }
+}
+/**
+ * 测试手动执行模型请求的工具调用（执行结果不回传模型）。
+ *
+ * 接口：POST /api/langchain/execute-tool-test
+ * 请求体：{ "question": "128 乘以 256 等于多少" }
+ * 成功响应：{ code: 200, message: '工具执行成功', data: { content, toolResults } }
+ *
+ * 与 toolAnswerTest 的区别：本接口只返回工具的执行明细，
+ * 不会让模型基于结果组织自然语言回答。
+ *
+ * @param req Express 请求对象，从 body 读取 question
+ * @param res Express 响应对象
+ */
+export async function executeToolTest(req: Request, res: Response) {
+  try {
+    const { question } = req.body
+
+    // 与 toolCallingTest 使用同样的入参校验，保证两个学习接口行为一致
+    if (typeof question !== 'string' || !question.trim()) {
+      return res.status(400).json({
+        code: 400,
+        message: '问题不能为空',
+        data: null,
+      })
+    }
+
+    const result = await executeToolCalls(question)
+
+    return res.json({
+      code: 200,
+      message: '工具执行成功',
+      data: result,
+    })
+  } catch (error) {
+    console.error('工具执行失败：', error)
+
+    return res.status(500).json({
+      code: 500,
+      message: '工具执行失败',
+      data: null,
+    })
+  }
+}
+/**
+ * 测试完整工具调用闭环：执行工具后把结果交还模型，生成最终回答。
+ *
+ * 接口：POST /api/langchain/tool-answer-test
+ * 请求体：{ "question": "128 乘以 256 等于多少" }
+ * 成功响应：{ code: 200, message: '工具调用成功', data: { answer, toolResults } }
+ *
+ * 完整链路：模型返回 tool_calls -> 执行工具 -> 封装 ToolMessage ->
+ * 第二轮调用模型 -> 基于真实计算结果生成自然语言答案。
+ *
+ * @param req Express 请求对象，从 body 读取 question
+ * @param res Express 响应对象
+ */
+export async function toolAnswerTest(req: Request, res: Response) {
+  try {
+    const { question } = req.body
+
+    // 边界校验：避免把空问题交给模型，导致其直接请求工具或返回无意义内容
+    if (!question) {
+      res.status(400).json({
+        code: 400,
+        message: 'question 不能为空',
+      })
+      return
+    }
+
+    const result = await executeToolAndGetAnswer(question)
+
+    res.json({
+      code: 200,
+      message: '工具调用成功',
+      data: result,
+    })
+  } catch (error) {
+    console.error('工具调用失败：', error)
+
+    res.status(500).json({
+      code: 500,
+      message: '工具调用失败',
     })
   }
 }

@@ -17,6 +17,8 @@
  *   只需要把 baseURL 指向 DeepSeek，并复用项目已有的 aiConfig 配置；
  * - 前面的 test/chain/stream/batch 函数主要用于学习和验证 LangChain 能力；
  *   chatWithHistory 与 streamChatWithHistory 已接入带 MySQL 持久化的会话聊天流程；
+ * - 文件末尾的 testToolCalling / executeToolCalls / executeToolAndGetAnswer
+ *   用于学习 LangChain Tools（工具调用），演示"模型决策 -> 执行工具 -> 回传结果"的完整闭环。
  * - 与 src/ai/models/deepseek.ts 的手写 fetch 方案相比，LangChain 负责消息结构、
  *   提示词模板和模型调用封装，业务代码更聚焦于"传什么消息、拿什么结果"。
  */
@@ -28,7 +30,13 @@ import { ChatPromptTemplate, MessagesPlaceholder } from '@langchain/core/prompts
 // 输出解析器：从模型返回的 AIMessage 中自动提取纯文本 content，供 LCEL 链路使用
 import { StringOutputParser } from '@langchain/core/output_parsers'
 import { aiConfig } from '../../config/ai.config'
-import { SystemMessage, HumanMessage, AIMessage } from '@langchain/core/messages'
+import { SystemMessage, HumanMessage, AIMessage, ToolMessage } from '@langchain/core/messages'
+// 计算器工具实例：executeToolCalls 中直接按其 name 匹配后调用
+import { calculatorTool } from '../tools/calculator.js'
+// tools：工具数组，传给 bindTools 让模型知道可用的工具清单
+// toolsMap：以名称为键的工具映射，用于执行模型返回的 tool_calls
+import { tools } from '../tools/index.js'
+import { toolsMap } from '../tools/index.js'
 
 /**
  * 初始化 LangChain 聊天模型实例。
@@ -373,5 +381,193 @@ export async function* streamChatWithHistory(
   // 异步迭代模型流；每次只产出一个增量片段，不在这里做持久化或 HTTP 写入
   for await (const chunk of stream) {
     yield chunk
+  }
+}
+/**
+ * 绑定了工具的聊天模型实例。
+ *
+ * bindTools 的作用：
+ * - 把工具的 name、description、参数 JSON Schema 一并随请求发给模型；
+ * - 模型据此判断"是否需要调用工具、调用哪个工具、传什么参数"；
+ * - 绑定只影响请求内容，不改变模型本身，也不会自动执行工具。
+ *
+ * 返回值类型仍是 Runnable，可直接 invoke，但响应中的 AIMessage 可能包含
+ * tool_calls 字段（而非普通文本），需要在业务代码中自行执行并回传结果。
+ */
+export const modelWithTools = langChainModel.bindTools(tools)
+
+/**
+ * 测试模型是否能够识别工具调用（只观察决策，不执行工具）。
+ *
+ * 用途：学习阶段验证"模型是否会在合适的问题上返回 tool_calls"。
+ * 例如提问"128 乘以 256 等于多少"时，预期返回：
+ *   toolCalls: [{ name: 'calculator', args: { a: 128, b: 256, operation: 'multiply' } }]
+ *
+ * 注意：这里只把模型的原始响应透出，实际计算并未发生，
+ * 因此 content 可能为空或只是模型的过渡性说明。
+ *
+ * @param question 用户问题
+ * @returns content（模型文本内容）与 toolCalls（模型请求的工具调用列表）
+ */
+export async function testToolCalling(question: string) {
+  const result = await modelWithTools.invoke(question)
+
+  return {
+    content: result.content,
+    toolCalls: result.tool_calls,
+  }
+}
+
+/**
+ * 执行模型返回的工具调用（手动匹配工具，不把结果回传模型）。
+ *
+ * 流程：
+ * 1. 调用绑定工具的模型，得到包含 tool_calls 的 AIMessage；
+ * 2. 遍历 tool_calls，按 name 匹配到 calculatorTool；
+ * 3. 执行工具，收集每个调用的参数与结果。
+ *
+ * 与 executeToolAndGetAnswer 的区别：
+ * - 本函数只演示"如何执行工具"，返回的是工具原始结果；
+ * - 不会把 ToolMessage 再次交还模型，因此模型不会基于结果生成自然语言答案。
+ *
+ * 注意：这里使用固定 if 匹配单一工具，仅适合学习演示；
+ * 多工具场景应改用 toolsMap 按名称动态查找。
+ *
+ * @param question 用户问题
+ * @returns 模型的原始 content 与每个工具调用的执行结果
+ */
+export async function executeToolCalls(question: string) {
+  // 1. 让模型判断是否调用工具；没有合适工具时 tool_calls 为空数组或 undefined
+  const aiMessage = await modelWithTools.invoke(question)
+
+  // 2. 获取工具调用请求；使用 ?? [] 兜底，避免 undefined 导致遍历报错
+  const toolCalls = aiMessage.tool_calls ?? []
+
+  // 3. 逐个执行工具，收集结果用于调试与响应展示
+  const toolResults = []
+
+  for (const toolCall of toolCalls) {
+    // 仅处理计算器工具；模型可能返回其他名称（或幻觉名称），这里直接跳过
+    if (toolCall.name === calculatorTool.name) {
+      // 显式 Number() 转换：模型生成的 JSON 参数理论上已是数字，
+      // 但部分兼容接口可能返回字符串，转换可避免字符串拼接导致错误结果
+      const result = await calculatorTool.invoke({
+        a: Number(toolCall.args.a),
+        b: Number(toolCall.args.b),
+        operation: toolCall.args.operation,
+      })
+
+      toolResults.push({
+        toolName: toolCall.name,
+        args: toolCall.args,
+        result,
+      })
+    }
+  }
+
+  return {
+    content: aiMessage.content,
+    toolResults,
+  }
+}
+
+/**
+ * 执行工具并将结果交还模型，得到最终自然语言答案（完整的工具调用闭环）。
+ *
+ * 两轮模型调用：
+ *   第一轮：模型输出 AIMessage.tool_calls（决定调用哪个工具、传什么参数）；
+ *   执行工具：根据 tool_calls 调用真实工具，得到结果；
+ *   第二轮：把 [用户问题, 第一轮 AIMessage, ToolMessage...] 一起发给模型，
+ *           模型基于工具结果生成最终回答。
+ *
+ * 为什么第二轮要同时传入 aiMessage？
+ * - 模型的工具调用请求本身属于对话历史的一部分；
+ * - ToolMessage 通过 tool_call_id 与对应的 tool_call 建立关联（协议要求），
+ *   缺少原始 AIMessage 或 ID 不匹配时，模型/接口会报错。
+ *
+ * 若模型判断无需工具（tool_calls 为空），直接返回第一轮的文本回答。
+ *
+ * @param question 用户问题
+ * @returns answer（最终自然语言回答）与 toolResults（工具执行明细）
+ * @throws 工具调用缺少 id、找不到对应工具时抛错
+ */
+export async function executeToolAndGetAnswer(question: string) {
+  // 1. 第一次调用模型：让它决定是否需要工具、需要哪个工具
+  const aiMessage = await modelWithTools.invoke(question)
+
+  // 2. 获取工具调用请求
+  const toolCalls = aiMessage.tool_calls ?? []
+
+  // 模型认为问题无需工具时，直接以第一轮回答作为最终答案
+  if (toolCalls.length === 0) {
+    return {
+      answer: String(aiMessage.content),
+      toolResults: [],
+    }
+  }
+
+  // 3. 准备工具结果：toolMessages 用于回传模型，toolResults 用于接口展示
+  const toolMessages: ToolMessage[] = []
+  const toolResults = []
+
+  for (const toolCall of toolCalls) {
+    // 1. 校验工具调用 ID：ToolMessage 必须通过 tool_call_id 与调用请求配对
+    if (!toolCall.id) {
+      throw new Error('工具调用缺少 tool_call_id')
+    }
+
+    // 2. 根据工具名称动态查找工具，支持未来注册多个工具
+    const selectedTool = toolsMap.get(toolCall.name)
+
+    // 3. 模型可能返回不存在的工具名（幻觉），这里显式报错便于排查
+    if (!selectedTool) {
+      throw new Error(`未找到工具：${toolCall.name}`)
+    }
+
+    // 4. 以标准 tool_call 结构调用工具，LangChain 会自动完成参数校验并返回 ToolMessage
+    const toolMessage = await selectedTool.invoke({
+      type: 'tool_call',
+      name: toolCall.name,
+      args: toolCall.args,
+      id: toolCall.id,
+    })
+
+    // 提取真正的工具执行结果：content 可能是字符串或内容块数组，统一转为字符串
+    const result =
+      typeof toolMessage.content === 'string'
+        ? toolMessage.content
+        : JSON.stringify(toolMessage.content)
+
+    // 5. 保存工具执行明细，便于接口返回给前端观察调用过程
+    toolResults.push({
+      toolName: toolCall.name,
+      args: toolCall.args,
+      result,
+    })
+
+    // 6. 将工具结果封装成 ToolMessage，tool_call_id 必须与请求中的 id 一致，
+    //    否则第二轮模型调用会因协议不匹配而失败
+    toolMessages.push(
+      new ToolMessage({
+        content: String(result),
+        tool_call_id: toolCall.id,
+      }),
+    )
+  }
+
+  // 5. 第二轮调用：把用户问题、模型原始工具调用消息、工具结果一起交还模型，
+  //    让模型基于真实计算结果生成最终自然语言回答
+  const finalMessage = await langChainModel.invoke([
+    new HumanMessage(question),
+    aiMessage,
+    ...toolMessages,
+  ])
+
+  return {
+    answer:
+      typeof finalMessage.content === 'string'
+        ? finalMessage.content
+        : JSON.stringify(finalMessage.content),
+    toolResults,
   }
 }
