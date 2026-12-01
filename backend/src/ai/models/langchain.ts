@@ -31,12 +31,11 @@ import { ChatPromptTemplate, MessagesPlaceholder } from '@langchain/core/prompts
 import { StringOutputParser } from '@langchain/core/output_parsers'
 import { aiConfig } from '../../config/ai.config'
 import { SystemMessage, HumanMessage, AIMessage, ToolMessage } from '@langchain/core/messages'
-// 计算器工具实例：executeToolCalls 中直接按其 name 匹配后调用
+// 计算器工具实例：executeToolCalls 中直接按其 name 匹配后调用（学习演示用）
 import { calculatorTool } from '../tools/calculator.js'
 // tools：工具数组，传给 bindTools 让模型知道可用的工具清单
-// toolsMap：以名称为键的工具映射，用于执行模型返回的 tool_calls
-import { tools } from '../tools/index.js'
-import { toolsMap } from '../tools/index.js'
+// executeTool：统一工具执行入口，按名称分发到具体工具，executeToolAndGetAnswer 中使用
+import { tools, executeTool } from '../tools/index.js'
 
 /**
  * 初始化 LangChain 聊天模型实例。
@@ -431,7 +430,7 @@ export async function testToolCalling(question: string) {
  * - 不会把 ToolMessage 再次交还模型，因此模型不会基于结果生成自然语言答案。
  *
  * 注意：这里使用固定 if 匹配单一工具，仅适合学习演示；
- * 多工具场景应改用 toolsMap 按名称动态查找。
+ * 生产/多工具场景应改用 tools/index.ts 中的 executeTool() 统一分发。
  *
  * @param question 用户问题
  * @returns 模型的原始 content 与每个工具调用的执行结果
@@ -516,27 +515,9 @@ export async function executeToolAndGetAnswer(question: string) {
       throw new Error('工具调用缺少 tool_call_id')
     }
 
-    // 2. 根据工具名称动态查找工具，支持未来注册多个工具
-    const selectedTool = toolsMap.get(toolCall.name)
-
-    // 3. 模型可能返回不存在的工具名（幻觉），这里显式报错便于排查
-    if (!selectedTool) {
-      throw new Error(`未找到工具：${toolCall.name}`)
-    }
-
-    // 4. 以标准 tool_call 结构调用工具，LangChain 会自动完成参数校验并返回 ToolMessage
-    const toolMessage = await selectedTool.invoke({
-      type: 'tool_call',
-      name: toolCall.name,
-      args: toolCall.args,
-      id: toolCall.id,
-    })
-
-    // 提取真正的工具执行结果：content 可能是字符串或内容块数组，统一转为字符串
-    const result =
-      typeof toolMessage.content === 'string'
-        ? toolMessage.content
-        : JSON.stringify(toolMessage.content)
+    // 调用统一执行入口：内部按 toolCall.name 分发到对应工具，
+    // 完成参数适配（如 Number 转换）与校验，直接返回工具的字符串结果
+    const result = await executeTool(toolCall.name, toolCall.args)
 
     // 5. 保存工具执行明细，便于接口返回给前端观察调用过程
     toolResults.push({
