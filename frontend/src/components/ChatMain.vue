@@ -13,7 +13,7 @@ import { computed, nextTick, ref, watch } from 'vue'
 import { useChatStore } from '../stores/chat'
 import ChatInput from './ChatInput.vue'
 import MarkdownRenderer from './MarkdownRenderer.vue'
-import { Loading } from '@element-plus/icons-vue'
+import { Loading, CircleCheck, CircleClose } from '@element-plus/icons-vue'
 
 const chatStore = useChatStore()
 
@@ -100,8 +100,69 @@ function handleScroll() {
         <strong>
           {{ message.role === 'user' ? '你' : 'AI 助手' }}
         </strong>
+        <!-- Agent 工具调用过程：仅 AI 消息且收到工具事件时展示；
+             位于正文上方，体现"先调用工具、再生成回答"的执行顺序 -->
+        <div v-if="message.role === 'assistant' && message.toolTraces?.length" class="tool-traces">
+          <div
+            v-for="(trace, index) in message.toolTraces"
+            :key="`${trace.toolName}-${index}`"
+            class="tool-trace"
+          >
+            <div class="tool-header">
+              <div class="tool-name">
+                <!-- running 使用旋转 Loading，success/error 分别用绿勾与红叉，
+                     让用户无需阅读文字即可判断工具状态 -->
+                <el-icon v-if="trace.status === 'running'" class="is-loading">
+                  <Loading />
+                </el-icon>
+
+                <el-icon v-else-if="trace.status === 'success'" color="#67c23a">
+                  <CircleCheck />
+                </el-icon>
+
+                <el-icon v-else color="#f56c6c">
+                  <CircleClose />
+                </el-icon>
+
+                <strong>{{ trace.toolName }}</strong>
+              </div>
+
+              <span :class="['tool-status', trace.status]">
+                {{
+                  trace.status === 'running'
+                    ? '执行中'
+                    : trace.status === 'success'
+                      ? '执行成功'
+                      : '执行失败'
+                }}
+              </span>
+            </div>
+
+            <div class="tool-detail">
+              <!-- 参数始终展示，便于理解模型为什么这样调用工具；
+                   结果与错误按状态二选一展示，避免 running 阶段出现空白误导 -->
+              <div class="tool-label">调用参数</div>
+              <pre>{{ JSON.stringify(trace.args, null, 2) }}</pre>
+
+              <template v-if="trace.status === 'success'">
+                <div class="tool-label">执行结果</div>
+                <pre>{{ trace.result }}</pre>
+
+                <div v-if="trace.duration !== undefined" class="tool-duration">
+                  耗时：{{ trace.duration }} ms
+                </div>
+              </template>
+
+              <template v-if="trace.status === 'error'">
+                <div class="tool-label">错误信息</div>
+                <pre class="tool-error">{{ trace.error }}</pre>
+              </template>
+            </div>
+          </div>
+        </div>
+
         <div class="message-content">
-          <!-- AI 回复支持 Markdown；用户输入按纯文本展示（避免误渲染） -->
+          <!-- AI 回复支持 Markdown；用户输入按纯文本展示 -->
           <MarkdownRenderer v-if="message.role === 'assistant'" :content="message.content" />
 
           <span v-else>{{ message.content }}</span>
@@ -207,5 +268,76 @@ function handleScroll() {
 
 .generation-status.error {
   color: var(--el-color-danger);
+}
+/* Agent 工具调用区域：卡片纵向排列，与 AI 正文保持间距 */
+.tool-traces {
+  margin: 12px 0 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.tool-trace {
+  padding: 12px 14px;
+  border: 1px solid #e5e7eb;
+  border-radius: 8px;
+  background: #f9fafb;
+}
+
+.tool-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.tool-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.tool-status {
+  font-size: 12px;
+}
+
+.tool-status.running {
+  color: #409eff;
+}
+
+.tool-status.success {
+  color: #67c23a;
+}
+
+.tool-status.error,
+.tool-error {
+  color: #f56c6c;
+}
+
+.tool-detail {
+  margin-top: 12px;
+}
+
+.tool-label {
+  margin: 8px 0 4px;
+  font-size: 12px;
+  color: #909399;
+}
+
+.tool-detail pre {
+  margin: 0;
+  padding: 8px;
+  border-radius: 4px;
+  background: #f0f2f5;
+  /* 保留 JSON 格式化换行，同时允许长参数/长结果自动折行，避免撑破聊天气泡 */
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+
+.tool-duration {
+  margin-top: 8px;
+  text-align: right;
+  font-size: 12px;
+  color: #909399;
 }
 </style>

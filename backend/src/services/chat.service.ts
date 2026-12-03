@@ -16,7 +16,12 @@
 import { callDeepSeek, streamDeepSeek } from '../ai/models/deepseek.js'
 import * as messageService from './message.service.js'
 // LangChain 版模型调用：负责把历史记录转换成消息对象，并提供非流式/流式两种生成方式
-import { chatWithHistory, streamChatWithHistory } from '../ai/models/langchain'
+import {
+  chatWithHistory,
+  streamAgentWithHistory,
+  executeToolAndGetAnswer,
+  type AgentToolTrace,
+} from '../ai/models/langchain'
 
 /**
  * 对话消息结构（与模型接口保持一致）
@@ -155,6 +160,9 @@ export async function* chatWithConversation(
  * - 用户消息在调用模型前保存，确保模型失败时仍能保留用户输入；
  * - AI 回答只在完整生成成功后保存，因此失败时不会写入半截回答。
  *
+ * Agent 说明：本函数已接入 executeToolAndGetAnswer，模型可在多轮循环中调用工具；
+ * 数据库只保存最终 answer，不持久化中间工具调用过程。
+ *
  * @param conversationId 会话 ID，用于查询和写入 messages 表
  * @param content 本次用户输入
  * @returns 完整 AI 回答文本
@@ -191,7 +199,9 @@ export async function chatWithConversationLangChain(
   })
 
   // 4. 将历史消息和当前问题交给 LangChain，等待完整回答生成
-  const answer = await chatWithHistory(history, content)
+  const result = await executeToolAndGetAnswer(content, history)
+
+  const answer = result.answer
 
   // 5. 非流式场景下回答已完整，直接作为一条 assistant 消息落库
   await messageService.createMessage({
@@ -207,7 +217,8 @@ export async function chatWithConversationLangChain(
  * LangChain + MySQL 多轮流式对话（持久化）。
  *
  * 与非流式版本一样，先读取旧历史、再保存当前用户消息，避免本次问题重复进入上下文。
- * 随后逐块消费 streamChatWithHistory：
+ * 随后逐块消费 streamAgentWithHistory：
+ * - Agent 工具过程通过 onToolTrace 回调实时上报，并记录到后端日志；
  * - chunk 立即 yield 给控制器，控制器实时写入 SSE；
  * - answer 在 Service 内累积，用于最终保存完整 assistant 消息。
  *
@@ -219,12 +230,14 @@ export async function chatWithConversationLangChain(
  * @param conversationId 会话 ID
  * @param content 本次用户输入
  * @param signal 可选取消信号，由控制器在客户端断开时触发
+ * @param onToolTrace 可选工具过程回调，Controller 用它向前端推送 tool_trace SSE 事件
  * @yields AI 回答的增量文本片段
  */
 export async function* chatWithConversationLangChainStream(
   conversationId: string,
   content: string,
   signal?: AbortSignal,
+  onToolTrace?: (trace: AgentToolTrace) => void,
 ) {
   if (!content.trim()) {
     throw new Error('消息内容不能为空')
@@ -252,12 +265,24 @@ export async function* chatWithConversationLangChainStream(
 
   // 4. answer 用于聚合所有增量片段，chunk 则实时交给调用方
   let answer = ''
-
+  // 收集 Agent 工具调用记录（含 running 与 success/error 快照），仅用于日志排查，
+  // 当前不写入数据库；前端过程展示依赖 onToolTrace 的实时事件
+  const toolTraces: AgentToolTrace[] = []
   try {
-    for await (const chunk of streamChatWithHistory(history, content, signal)) {
+    for await (const chunk of streamAgentWithHistory(history, content, signal, (trace) => {
+      // 收集工具执行过程
+      toolTraces.push(trace)
+
+      // 输出工具调用记录，方便后端调试
+      console.log('[Agent Tool Trace]', trace)
+
+      // 将工具追踪事件通知 Controller
+      onToolTrace?.(trace)
+    })) {
       answer += chunk
       yield chunk
     }
+    console.log('[Agent Tool Traces Summary]', toolTraces)
   } finally {
     // 5. 无论正常完成、用户取消还是生成异常，只要有内容就保存；
     // 这样前端看到的部分回答与下次请求读取到的历史保持一致

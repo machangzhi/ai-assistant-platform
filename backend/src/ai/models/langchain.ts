@@ -17,8 +17,10 @@
  *   只需要把 baseURL 指向 DeepSeek，并复用项目已有的 aiConfig 配置；
  * - 前面的 test/chain/stream/batch 函数主要用于学习和验证 LangChain 能力；
  *   chatWithHistory 与 streamChatWithHistory 已接入带 MySQL 持久化的会话聊天流程；
- * - 文件末尾的 testToolCalling / executeToolCalls / executeToolAndGetAnswer
- *   用于学习 LangChain Tools（工具调用），演示"模型决策 -> 执行工具 -> 回传结果"的完整闭环。
+ * - 文件末尾的 testToolCalling / executeToolCalls 用于学习工具调用识别与手动执行；
+ *   executeToolAndGetAnswer 已升级为支持多轮工具调用的 Agent 循环（非流式）；
+ *   streamAgentWithHistory 在 Agent 循环基础上增加工具过程回调与最终答案流式输出，
+ *   并通过 onToolTrace 把 running/success/error 过程实时推给上层。
  * - 与 src/ai/models/deepseek.ts 的手写 fetch 方案相比，LangChain 负责消息结构、
  *   提示词模板和模型调用封装，业务代码更聚焦于"传什么消息、拿什么结果"。
  */
@@ -30,7 +32,13 @@ import { ChatPromptTemplate, MessagesPlaceholder } from '@langchain/core/prompts
 // 输出解析器：从模型返回的 AIMessage 中自动提取纯文本 content，供 LCEL 链路使用
 import { StringOutputParser } from '@langchain/core/output_parsers'
 import { aiConfig } from '../../config/ai.config'
-import { SystemMessage, HumanMessage, AIMessage, ToolMessage } from '@langchain/core/messages'
+import {
+  SystemMessage,
+  HumanMessage,
+  AIMessage,
+  ToolMessage,
+  BaseMessage,
+} from '@langchain/core/messages'
 // 计算器工具实例：executeToolCalls 中直接按其 name 匹配后调用（学习演示用）
 import { calculatorTool } from '../tools/calculator.js'
 // tools：工具数组，传给 bindTools 让模型知道可用的工具清单
@@ -471,84 +479,268 @@ export async function executeToolCalls(question: string) {
 }
 
 /**
- * 执行工具并将结果交还模型，得到最终自然语言答案（完整的工具调用闭环）。
+ * Agent 模式非流式问答：在循环中反复执行"模型决策 -> 工具调用 -> 结果回填"，
+ * 直到模型不再请求工具、直接给出最终答案。
  *
- * 两轮模型调用：
- *   第一轮：模型输出 AIMessage.tool_calls（决定调用哪个工具、传什么参数）；
- *   执行工具：根据 tool_calls 调用真实工具，得到结果；
- *   第二轮：把 [用户问题, 第一轮 AIMessage, ToolMessage...] 一起发给模型，
- *           模型基于工具结果生成最终回答。
+ * 与旧版"固定两轮调用"的区别：
+ * - 旧版只支持 模型 -> 工具 -> 模型 的一次闭环；
+ * - 本函数支持多轮工具调用，例如模型先查时间、再根据时间做计算，
+ *   每一步都会把 AIMessage 与 ToolMessage 追加进 messages，形成完整推理轨迹。
  *
- * 为什么第二轮要同时传入 aiMessage？
- * - 模型的工具调用请求本身属于对话历史的一部分；
- * - ToolMessage 通过 tool_call_id 与对应的 tool_call 建立关联（协议要求），
- *   缺少原始 AIMessage 或 ID 不匹配时，模型/接口会报错。
+ * 核心机制：
+ * 1. messages 同时承载历史对话、当前问题、每轮 AIMessage 和 ToolMessage；
+ * 2. 每轮都用绑定工具的 modelWithTools.invoke 让模型决定下一步；
+ * 3. tool_calls 为空表示模型已经具备足够信息，直接返回最终答案；
+ * 4. MAX_ITERATIONS 防止模型陷入无限工具调用，避免消耗过多 Token 或迟迟不结束。
  *
- * 若模型判断无需工具（tool_calls 为空），直接返回第一轮的文本回答。
- *
- * @param question 用户问题
- * @returns answer（最终自然语言回答）与 toolResults（工具执行明细）
- * @throws 工具调用缺少 id、找不到对应工具时抛错
+ * @param question 当前用户问题
+ * @param history 历史对话（user/assistant），默认空数组；会转换为对应消息对象放在问题之前
+ * @returns answer 最终自然语言答案；toolResults 所有工具执行明细；iterations 实际模型调用轮数
+ * @throws 工具调用缺少 id、工具不存在或超过最大轮数时抛错
  */
-export async function executeToolAndGetAnswer(question: string) {
-  // 1. 第一次调用模型：让它决定是否需要工具、需要哪个工具
-  const aiMessage = await modelWithTools.invoke(question)
+export async function executeToolAndGetAnswer(
+  question: string,
+  history: Array<{
+    role: 'user' | 'assistant'
+    content: string
+  }> = [],
+) {
+  // 最大循环次数，防止 Agent 无限调用工具
+  const MAX_ITERATIONS = 5
 
-  // 2. 获取工具调用请求
-  const toolCalls = aiMessage.tool_calls ?? []
+  // 保存完整对话消息
+  const messages: BaseMessage[] = [
+    ...history.map((item) => {
+      if (item.role === 'user') {
+        return new HumanMessage(item.content)
+      }
 
-  // 模型认为问题无需工具时，直接以第一轮回答作为最终答案
-  if (toolCalls.length === 0) {
-    return {
-      answer: String(aiMessage.content),
-      toolResults: [],
-    }
-  }
-
-  // 3. 准备工具结果：toolMessages 用于回传模型，toolResults 用于接口展示
-  const toolMessages: ToolMessage[] = []
-  const toolResults = []
-
-  for (const toolCall of toolCalls) {
-    // 1. 校验工具调用 ID：ToolMessage 必须通过 tool_call_id 与调用请求配对
-    if (!toolCall.id) {
-      throw new Error('工具调用缺少 tool_call_id')
-    }
-
-    // 调用统一执行入口：内部按 toolCall.name 分发到对应工具，
-    // 完成参数适配（如 Number 转换）与校验，直接返回工具的字符串结果
-    const result = await executeTool(toolCall.name, toolCall.args)
-
-    // 5. 保存工具执行明细，便于接口返回给前端观察调用过程
-    toolResults.push({
-      toolName: toolCall.name,
-      args: toolCall.args,
-      result,
-    })
-
-    // 6. 将工具结果封装成 ToolMessage，tool_call_id 必须与请求中的 id 一致，
-    //    否则第二轮模型调用会因协议不匹配而失败
-    toolMessages.push(
-      new ToolMessage({
-        content: String(result),
-        tool_call_id: toolCall.id,
-      }),
-    )
-  }
-
-  // 5. 第二轮调用：把用户问题、模型原始工具调用消息、工具结果一起交还模型，
-  //    让模型基于真实计算结果生成最终自然语言回答
-  const finalMessage = await langChainModel.invoke([
+      return new AIMessage(item.content)
+    }),
     new HumanMessage(question),
-    aiMessage,
-    ...toolMessages,
-  ])
+  ]
 
-  return {
-    answer:
-      typeof finalMessage.content === 'string'
-        ? finalMessage.content
-        : JSON.stringify(finalMessage.content),
-    toolResults,
+  // 保存所有工具执行结果
+  const toolResults: Array<{
+    toolName: string
+    args: Record<string, any>
+    result: string
+  }> = []
+
+  // Agent 执行循环
+  for (let i = 0; i < MAX_ITERATIONS; i++) {
+    // 1. 调用模型
+    const aiMessage = await modelWithTools.invoke(messages)
+
+    // 2. 将模型响应加入消息历史
+    messages.push(aiMessage)
+
+    // 3. 获取工具调用请求
+    const toolCalls = aiMessage.tool_calls ?? []
+
+    // 4. 如果没有工具调用，说明模型已经生成最终答案
+    if (toolCalls.length === 0) {
+      return {
+        answer:
+          typeof aiMessage.content === 'string'
+            ? aiMessage.content
+            : JSON.stringify(aiMessage.content),
+        toolResults,
+        iterations: i + 1,
+      }
+    }
+
+    // 5. 执行模型请求的所有工具
+    for (const toolCall of toolCalls) {
+      if (!toolCall.id) {
+        throw new Error('工具调用缺少 tool_call_id')
+      }
+
+      const result = await executeTool(toolCall.name, toolCall.args)
+
+      // 保存工具执行记录
+      toolResults.push({
+        toolName: toolCall.name,
+        args: toolCall.args,
+        result,
+      })
+
+      // 6. 将工具执行结果加入消息历史
+      messages.push(
+        new ToolMessage({
+          content: result,
+          tool_call_id: toolCall.id,
+        }),
+      )
+    }
   }
+
+  // 超过最大循环次数仍未结束
+  throw new Error(`Agent 超过最大执行次数：${MAX_ITERATIONS}`)
+}
+
+/**
+ * Agent 单次工具调用的追踪记录。
+ *
+ * 同一次调用会先后产生多条记录：running -> success/error。
+ * 后端通过 SSE 实时推送给前端，前端据此展示"执行中/成功/失败"的过程卡片。
+ */
+export interface AgentToolTrace {
+  /** 工具名称，与注册中心 tools 中的 name 一致 */
+  toolName: string
+  /** 模型生成的原始调用参数 */
+  args: Record<string, any>
+  /** 当前状态：执行中 / 成功 / 失败 */
+  status: 'running' | 'success' | 'error'
+  /** 成功时的工具返回值（字符串） */
+  result?: string
+  /** 失败时的错误信息 */
+  error?: string
+  /** 本次工具执行耗时（毫秒），成功或失败时填写 */
+  duration?: number
+}
+
+/**
+ * Agent + 历史消息 + 流式输出。
+ *
+ * 执行流程：
+ * 1. 将历史消息和当前问题放入上下文；
+ * 2. 每轮先调用绑定工具的模型，判断是否需要工具；
+ * 3. 若有 tool_calls：通过 onToolTrace 通知"开始执行"，执行工具后再次通知结果，
+ *    并把 ToolMessage 回填到消息历史，进入下一轮；
+ * 4. 若没有 tool_calls：改用 langChainModel.stream 对最终答案逐块输出。
+ *
+ * 为什么最终答案要重新 stream，而不是直接 yield aiMessage.content？
+ * - 决策阶段用 invoke 是为了完整读取 tool_calls，此时 content 通常为空或只是过渡文本；
+ * - 当模型决定不再用工具时，再发起一次 stream 调用，才能以 SSE 方式逐字返回自然语言答案。
+ *
+ * @param history 历史对话（仅 user/assistant）
+ * @param question 当前用户问题
+ * @param signal 可选取消信号；客户端断开时停止模型调用与流读取
+ * @param onToolTrace 工具过程回调，running/success/error 各触发一次，供 Controller 推送 SSE
+ * @yields 最终答案的文本增量（工具过程不通过 yield 返回，而是走 onToolTrace）
+ * @throws 问题为空、工具调用缺 id、工具执行失败或超过最大轮数时抛错
+ */
+export async function* streamAgentWithHistory(
+  history: Array<{ role: 'user' | 'assistant'; content: string }>,
+  question: string,
+  signal?: AbortSignal,
+  onToolTrace?: (trace: AgentToolTrace) => void,
+) {
+  if (!question.trim()) {
+    throw new Error('消息内容不能为空')
+  }
+
+  const MAX_ITERATIONS = 5
+
+  // 构建完整消息历史：数据库中的 role/content 需要转换成 LangChain 消息对象，
+  // 当前问题固定放在最后，作为本轮 Agent 推理的起点
+  const messages: BaseMessage[] = [
+    ...history.map((item) => {
+      if (item.role === 'user') {
+        return new HumanMessage(item.content)
+      }
+
+      return new AIMessage(item.content)
+    }),
+    new HumanMessage(question),
+  ]
+
+  // Agent 工具调用循环：每轮都可能产生新的 AIMessage 与若干 ToolMessage
+  for (let i = 0; i < MAX_ITERATIONS; i++) {
+    if (signal?.aborted) {
+      return
+    }
+
+    // 第一步：模型判断是否需要调用工具
+    const aiMessage = await modelWithTools.invoke(messages, { signal })
+
+    messages.push(aiMessage)
+
+    const toolCalls = aiMessage.tool_calls ?? []
+
+    // 第二步：没有工具调用，开始流式生成最终答案
+    if (toolCalls.length === 0) {
+      const stream = await langChainModel.stream(messages, { signal })
+
+      for await (const chunk of stream) {
+        if (signal?.aborted) {
+          return
+        }
+
+        if (typeof chunk.content === 'string') {
+          yield chunk.content
+        } else if (Array.isArray(chunk.content)) {
+          for (const item of chunk.content) {
+            if (
+              typeof item === 'object' &&
+              item !== null &&
+              'text' in item &&
+              typeof item.text === 'string'
+            ) {
+              yield item.text
+            }
+          }
+        }
+      }
+
+      return
+    }
+
+    // 第三步：执行模型请求的所有工具
+    for (const toolCall of toolCalls) {
+      if (!toolCall.id) {
+        throw new Error('工具调用缺少 tool_call_id')
+      }
+
+      if (signal?.aborted) return
+
+      // 记录工具开始执行的时间
+      const startTime = Date.now()
+
+      // 创建工具调用记录
+      const trace: AgentToolTrace = {
+        toolName: toolCall.name,
+        args: toolCall.args,
+        status: 'running',
+      }
+
+      // 通知外部：工具开始执行。
+      // 使用 { ...trace } 拷贝，避免后续修改 trace 时影响已发送的快照
+      onToolTrace?.({ ...trace })
+
+      try {
+        // 执行工具
+        const result = await executeTool(toolCall.name, toolCall.args)
+
+        // 更新执行结果
+        trace.status = 'success'
+        trace.result = result
+        trace.duration = Date.now() - startTime
+
+        // 通知外部：工具执行成功
+        onToolTrace?.({ ...trace })
+
+        // 将工具结果交还给模型
+        messages.push(
+          new ToolMessage({
+            content: result,
+            tool_call_id: toolCall.id,
+          }),
+        )
+      } catch (error) {
+        // 记录工具执行失败
+        trace.status = 'error'
+        trace.error = error instanceof Error ? error.message : String(error)
+        trace.duration = Date.now() - startTime
+
+        // 通知外部：工具执行失败
+        onToolTrace?.({ ...trace })
+
+        throw error
+      }
+    }
+  }
+
+  throw new Error(`Agent 超过最大执行次数：${MAX_ITERATIONS}`)
 }

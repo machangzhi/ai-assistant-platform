@@ -15,7 +15,7 @@
 
 import { computed, ref } from 'vue'
 import { defineStore } from 'pinia'
-import type { Conversation, ChatMessage, GenerationStatus } from '../types/chat'
+import type { Conversation, ChatMessage, GenerationStatus, AgentToolTrace } from '../types/chat'
 import {
   streamChat,
   getConversations as getConversationsApi,
@@ -302,12 +302,14 @@ export const useChatStore = defineStore('chat', () => {
         }
       }
 
-      // 创建 AI 消息占位符
+      // 创建 AI 消息占位符：toolTraces 先置空数组，后续 Agent 事件会逐步填充，
+      // 这样工具卡片能在最终答案返回前就显示出来
       const assistantMessage: ChatMessage = {
         id: crypto.randomUUID(),
         role: 'assistant',
         content: '',
         loading: true,
+        toolTraces: [],
       }
 
       conversation.messages.push(assistantMessage)
@@ -320,10 +322,36 @@ export const useChatStore = defineStore('chat', () => {
         conversationId: conversation.id,
         content,
         signal: abortController.signal,
+
+        // 接收 AI 文本增量
         onMessage(chunk) {
           generationStatus.value = 'streaming'
+
           if (reactiveAssistantMessage) {
             reactiveAssistantMessage.content += chunk
+          }
+        },
+
+        // 接收 Agent 工具调用记录
+        onToolTrace(trace: AgentToolTrace) {
+          if (!reactiveAssistantMessage) return
+
+          reactiveAssistantMessage.toolTraces ??= []
+
+          // 后端没有下发 tool_call_id，因此用"工具名 + 参数 JSON"识别同一次调用：
+          // running 事件先 push 一条记录，success/error 事件再覆盖同一条，
+          // 避免界面把一次调用显示成多张卡片；不同参数或不同工具则分别保留。
+          const existingIndex = reactiveAssistantMessage.toolTraces.findIndex(
+            (item) =>
+              item.toolName === trace.toolName &&
+              JSON.stringify(item.args) === JSON.stringify(trace.args),
+          )
+
+          if (existingIndex !== -1) {
+            // 直接替换数组元素，触发 Vue 响应式更新，让状态图标与结果即时刷新
+            reactiveAssistantMessage.toolTraces[existingIndex] = trace
+          } else {
+            reactiveAssistantMessage.toolTraces.push(trace)
           }
         },
       })

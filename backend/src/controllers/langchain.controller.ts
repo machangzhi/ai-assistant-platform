@@ -424,9 +424,17 @@ export async function conversationChatTest(req: Request, res: Response) {
  * 处理顺序：
  * 1. 先用普通 JSON 响应完成参数与会话存在性校验；
  * 2. 校验通过后再切换为 SSE 响应头，避免已写流之后又尝试返回 400/404 JSON；
- * 3. 消费 Service 的异步生成器，把每个文本片段写成 data: {"content":"..."}；
- * 4. 正常完成写 data: [DONE]，异常写 data: {"error":"..."}；
- * 5. 客户端断开时通过 AbortController 取消模型流，Service 的 finally 会保存已生成内容。
+ * 3. Agent 执行工具期间，Service 回调会推送 data: {"type":"tool_trace","data":{...}}，
+ *    前端据此实时渲染工具状态卡片；
+ * 4. 最终答案阶段，把每个文本片段写成 data: {"type":"token","content":"..."}；
+ * 5. 正常完成写 data: [DONE]，异常写 data: {"error":"..."}；
+ * 6. 客户端断开时通过 AbortController 取消模型流，Service 的 finally 会保存已生成内容。
+ *
+ * SSE 事件协议（前端按 type 分发）：
+ * - tool_trace：工具调用过程，data 为 AgentToolTrace（running/success/error）；
+ * - token：AI 最终答案的文本增量；
+ * - error：后端生成失败提示；
+ * - [DONE]：流式结束标记。
  *
  * @param req Express 请求对象，从 params 读取会话 ID、从 body 读取 content
  * @param res Express 响应对象（校验通过后切换为流式响应）
@@ -491,12 +499,30 @@ export async function langChainConversationChatStream(req: Request, res: Respons
         conversationId,
         content,
         abortController.signal,
+        (trace) => {
+          // Agent 工具过程通过独立回调推送，而不是混入文本 chunk：
+          // 这样前端可以把"工具卡片"和"AI 正文"分开渲染。
+          // 同一次调用会推送 running 与 success/error 两条事件，前端负责按参数匹配更新。
+          if (!res.destroyed && !res.writableEnded) {
+            res.write(
+              `data: ${JSON.stringify({
+                type: 'tool_trace',
+                data: trace,
+              })}\n\n`,
+            )
+          }
+        },
       )) {
-        // 响应流已销毁说明连接不可用，继续 write 会抛错，因此立即停止
         if (res.destroyed) break
 
-        // 每条 SSE 事件以空行结尾；JSON 序列化可避免换行、引号破坏协议格式
-        res.write(`data: ${JSON.stringify({ content: chunk })}\n\n`)
+        // 发送 AI 文本增量；type: 'token' 与 tool_trace 区分，
+        // JSON 序列化可避免内容中的换行、引号破坏 SSE 协议格式
+        res.write(
+          `data: ${JSON.stringify({
+            type: 'token',
+            content: chunk,
+          })}\n\n`,
+        )
       }
 
       // 仅在连接仍可用时写入结束标记并关闭响应
