@@ -1,5 +1,9 @@
+# 对所有文件：text=auto 让 Git 自动判断文本/二进制，入库时统一规范化行尾；
+# eol=lf 确保检出时为 LF（Unix 风格），与 .editorconfig 的 end_of_line=lf 保持一致，
+# 从源头避免 Windows CRLF 与 macOS/Linux LF 混用导致的跨平台换行混乱
 * text=auto eol=lf
 
+# 声明以下为二进制文件：Git 不会对它们做行尾转换，也不会尝试生成文本 diff
 *.png binary
 *.jpg binary
 *.jpeg binary

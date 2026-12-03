@@ -8,6 +8,8 @@
  * - 为消息生成唯一 ID 并落库。
  */
 
+// 从 node:crypto 显式导入 randomUUID；也可直接使用全局 crypto.randomUUID()（Node 19+ 起为全局），
+// 两者等价，这里采用显式导入以便在低版本 Node 下同样可用并获得清晰的类型提示。
 import { randomUUID } from 'node:crypto'
 
 import * as messageRepository from '../repositories/message.repository.js'

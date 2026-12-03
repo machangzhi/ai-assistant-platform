@@ -18,7 +18,10 @@ import * as conversationRepository from '../repositories/conversation.repository
  * @returns 新建后的完整会话记录（从数据库中重新查询，保证字段一致）
  */
 export async function createConversation(title?: string) {
-  // 使用 UUID 作为主键，避免自增 ID 在分布式/多端场景下的可预测性与冲突问题
+  // 使用 UUID 作为主键，避免自增 ID 在分布式/多端场景下的可预测性与冲突问题。
+  // 这里直接使用全局 crypto（Node 19+ 起 crypto 成为全局对象，与浏览器 Web Crypto 同源），
+  // 因此无需 import；对照 message.service.ts 中从 'node:crypto' 显式导入 randomUUID 的写法，
+  // 两种方式等价，显式导入在低版本 Node 或需要明确类型提示时更稳妥。
   const id = crypto.randomUUID()
 
   // 标题做去空格 + 截断，避免超长内容写入数据库

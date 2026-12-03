@@ -31,7 +31,7 @@ import { ChatOpenAI } from '@langchain/openai'
 import { ChatPromptTemplate, MessagesPlaceholder } from '@langchain/core/prompts'
 // 输出解析器：从模型返回的 AIMessage 中自动提取纯文本 content，供 LCEL 链路使用
 import { StringOutputParser } from '@langchain/core/output_parsers'
-import { aiConfig } from '../../config/ai.config'
+import { aiConfig } from '../../config/ai.config.js'
 import {
   SystemMessage,
   HumanMessage,

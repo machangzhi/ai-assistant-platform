@@ -275,6 +275,8 @@ export const useChatStore = defineStore('chat', () => {
       }
 
       // 添加用户消息到前端
+      // id 用浏览器全局 crypto.randomUUID() 生成（Web Crypto API，现代浏览器均支持），
+      // 仅用于前端列表渲染与响应式占位匹配；消息真正落库后由后端生成数据库 ID。
       const userMessage: ChatMessage = {
         id: crypto.randomUUID(),
         role: 'user',

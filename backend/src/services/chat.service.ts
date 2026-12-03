@@ -21,7 +21,7 @@ import {
   streamAgentWithHistory,
   executeToolAndGetAnswer,
   type AgentToolTrace,
-} from '../ai/models/langchain'
+} from '../ai/models/langchain.js'
 
 /**
  * 对话消息结构（与模型接口保持一致）
