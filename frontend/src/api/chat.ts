@@ -11,7 +11,7 @@
  * - 本文件对外返回 `data`，把 HTTP/业务细节挡在 API 层内；
  * - 后端字段是下划线命名（created_at），交由调用方按需转换。
  */
-
+import type { AgentToolTrace } from '../types/chat'
 /** 会话 DTO：后端返回的原始结构 */
 export interface ConversationDTO {
   id: string
@@ -27,9 +27,20 @@ interface ApiResponse<T> {
   data: T
 }
 
-/** SSE 中每个 data 事件解析后的结构 */
+/**
+ * SSE 中每个 data 事件解析后的结构。
+ *
+ * 后端使用 type 区分事件：
+ * - token：AI 文本增量，正文在 content；
+ * - tool_trace：Agent 工具过程，详情在 data；
+ * - 未带 type 但含 error：后端生成失败；
+ * - 纯文本 [DONE] 不属于 JSON，会在 JSON.parse 前单独处理。
+ */
 interface StreamChunk {
-  content: string
+  type?: 'token' | 'tool_trace'
+  content?: string
+  data?: AgentToolTrace
+  error?: string
 }
 
 /** 流式聊天参数 */
@@ -37,7 +48,12 @@ interface StreamOptions {
   conversationId: string
   content: string
   signal?: AbortSignal
+
+  // AI 文本增量回调：仅在收到 type: 'token' 事件时触发
   onMessage: (content: string) => void
+
+  // Agent 工具追踪回调：收到 type: 'tool_trace' 时触发，可选，便于只关心正文的调用方复用
+  onToolTrace?: (trace: AgentToolTrace) => void
 }
 
 /**
@@ -226,8 +242,20 @@ export async function streamChat(options: StreamOptions) {
 
         const chunk = JSON.parse(data) as StreamChunk
 
-        if (typeof chunk.content === 'string') {
+        // 按事件类型分发，避免把工具过程误拼进 AI 正文
+        // 1. AI 文本增量事件
+        if (chunk.type === 'token' && typeof chunk.content === 'string') {
           options.onMessage(chunk.content)
+        }
+
+        // 2. Agent 工具调用追踪事件
+        if (chunk.type === 'tool_trace' && chunk.data) {
+          options.onToolTrace?.(chunk.data)
+        }
+
+        // 3. 后端错误事件：转成异常抛出，让 Store 统一进入 error 状态并展示兜底提示
+        if (chunk.error) {
+          throw new Error(chunk.error)
         }
       }
     }
