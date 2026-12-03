@@ -99,6 +99,8 @@ export async function* streamDeepSeek(
   messages: ChatMessage[],
   signal?: AbortSignal,
 ): AsyncGenerator<string> {
+  // 与非流式 callDeepSeek 保持一致：配置缺失属于部署问题，尽早失败并给出明确提示，
+  // 避免已经建立流式连接、开始消费后才暴露配置错误
   if (!aiConfig.apiKey) {
     throw new Error('DEEPSEEK_API_KEY 未配置')
   }

@@ -20,7 +20,7 @@
  */
 
 import { Router } from 'express'
-import * as langchainController from '../controllers/langchain.controller'
+import * as langchainController from '../controllers/langchain.controller.js'
 
 const router = Router()
 

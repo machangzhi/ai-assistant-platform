@@ -1,7 +1,14 @@
+# Prettier 不格式化以下文件（列出的路径/模式均被忽略）
+
+# 第三方依赖与构建产物：自动生成，无需格式化
 node_modules
 dist
 build
 coverage
+
+# 锁文件：由 npm 自动生成与维护，格式化会产生无意义的大 diff，故排除
 package-lock.json
+
+# 已压缩的产物文件：本身已是压缩版，不应再被格式化
 *.min.js
 *.min.css

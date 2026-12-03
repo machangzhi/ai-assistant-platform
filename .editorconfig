@@ -1,12 +1,22 @@
+# 表示此文件为配置根：编辑器读取到此处即停止向上层目录继续查找 .editorconfig
 root = true
 
+# 对所有文件生效的通用规则
 [*]
+# 统一使用 UTF-8 编码，避免中文乱码
 charset = utf-8
+# 行尾统一为 LF（Unix 风格），与 .gitattributes 配合，避免 Windows CRLF 造成跨平台 diff 噪声
 end_of_line = lf
+# 使用空格而非 Tab 缩进
 indent_style = space
+# 缩进宽度为 2 个空格（与 Prettier 配置保持一致）
 indent_size = 2
+# 文件末尾保留一个换行符，避免 diff 噪声与部分工具的「无末尾换行」警告
 insert_final_newline = true
+# 保存时自动去除行尾多余空格
 trim_trailing_whitespace = true
 
+# Markdown 文件例外：行尾两个空格在 Markdown 中表示强制换行，
+# 因此不能自动去除行尾空白，否则会破坏排版语义
 [*.md]
 trim_trailing_whitespace = false

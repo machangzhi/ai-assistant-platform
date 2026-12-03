@@ -1,4 +1,5 @@
 # Git 提交前钩子（由 Husky 调用）
 # 作用：对暂存区中的文件执行 lint-staged 配置的任务（目前是用 Prettier 格式化），
 # 保证入库代码风格一致。若格式化失败，本次提交会被阻止。
+# lint-staged 的具体规则定义在根目录 package.json 的 lint-staged 字段中。
 npx lint-staged

@@ -1,25 +1,32 @@
 {
   "compilerOptions": {
-    // 编译目标：ES2022（Node 18+ 已支持）
-    "target": "ES2022", //编译后的 JavaScript 目标版本
-    // 输出 ESM 模块（package.json 中 "type": "module"）
+    // 编译目标：ES2022（Node 18+ 原生支持，无需再降级语法，产物更接近源码）
+    "target": "ES2022",
+    // 输出模块格式：ESNext（即 ESM），与 package.json 的 "type": "module" 配套
     "module": "ESNext",
-    // 面向打包/现代 ESM 的模块解析策略
-    "moduleResolution": "Bundler", //使用适合现代 ESM 工程的模块解析方式
-    "rootDir": "./src", //源码目录
-    "outDir": "./dist", //编译输出目录
-    "strict": true, //开启 TypeScript 严格检查
-    // 允许以 ES 模块方式默认导入 CommonJS 包（如 express）
+    // 模块解析策略：Bundler 面向现代 ESM/打包工具，对导入扩展名较宽松。
+    // 注意：虽然该策略允许省略扩展名，本项目约定仍要求相对导入显式写 .js
+    // （见 src/app.ts 头注释），以保证 tsc 产物在 Node ESM 运行时可直接被解析。
+    "moduleResolution": "Bundler",
+    // 源码根目录（决定输出目录 dist 的相对结构）
+    "rootDir": "./src",
+    // 编译产物输出目录
+    "outDir": "./dist",
+    // 开启严格类型检查（同时启用 strictNullChecks 等一组严格选项）
+    "strict": true,
+    // 允许以 ESM 默认导入方式引入 CommonJS 包（如 express、mysql2），写法更自然
     "esModuleInterop": true,
-    // 文件名大小写敏感，避免跨平台（Windows/macOS）不一致
+    // 强制文件名大小写一致：避免 Windows 不区分大小写导致 macOS/Linux 部署时找不到模块
     "forceConsistentCasingInFileNames": true,
-    // 跳过 node_modules 中第三方声明的类型检查，提升编译速度
+    // 跳过 node_modules 中第三方 .d.ts 的类型检查，只检查工程自身代码，加快编译
     "skipLibCheck": true,
-    // 生成 .d.ts 类型声明（便于被其他工程引用）
+    // 生成 .d.ts 类型声明文件，方便产物被其他 TS 工程引用
     "declaration": true,
-    // 生成 sourcemap，便于线上堆栈映射到源码
+    // 生成 source map，便于运行时错误堆栈映射回 TS 源码行号
     "sourceMap": true
   },
+  // 参与编译的文件范围：仅 src 目录
   "include": ["src"],
+  // 明确排除依赖与产物目录，避免重复编译或误编译生成物
   "exclude": ["node_modules", "dist"]
 }
