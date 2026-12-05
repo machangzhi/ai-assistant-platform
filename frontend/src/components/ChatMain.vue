@@ -103,6 +103,32 @@ function handleScroll() {
         <!-- Agent 工具调用过程：仅 AI 消息且收到工具事件时展示；
              位于正文上方，体现"先调用工具、再生成回答"的执行顺序 -->
         <div v-if="message.role === 'assistant' && message.toolTraces?.length" class="tool-traces">
+          <!-- 工具调用统计 -->
+          <div class="tool-summary">
+            <span> 工具调用：{{ message.toolTraces.length }} 次 </span>
+
+            <span class="completed">
+              已完成：
+              {{ message.toolTraces.filter((item) => item.status !== 'running').length }}
+              /
+              {{ message.toolTraces.length }}
+            </span>
+
+            <span class="success">
+              成功：
+              {{ message.toolTraces.filter((item) => item.status === 'success').length }}
+            </span>
+
+            <span class="error">
+              失败：
+              {{ message.toolTraces.filter((item) => item.status === 'error').length }}
+            </span>
+
+            <span class="running">
+              执行中：
+              {{ message.toolTraces.filter((item) => item.status === 'running').length }}
+            </span>
+          </div>
           <!-- key 用 callId 而不是数组下标：同一次调用的状态更新（running→success/error）
                会复用同一个 DOM 节点，避免列表重建或错位；callId 全局唯一，比下标更稳定 -->
           <div v-for="trace in message.toolTraces" :key="trace.callId" class="tool-trace">
@@ -337,5 +363,44 @@ function handleScroll() {
   text-align: right;
   font-size: 12px;
   color: #909399;
+}
+/* Agent 工具调用统计：一行胶囊标签，容器本身无边框无底色，
+   各标签用「浅色底 + 同色系文字」区分状态，与设计稿保持一致 */
+.tool-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 10px;
+  font-size: 12px;
+}
+
+/* 通用胶囊：默认蓝色，对应「工具调用」总次数；
+   其余状态类只覆盖底色与文字色，结构保持一致 */
+.tool-summary > span {
+  padding: 3px 10px;
+  border-radius: 999px;
+  line-height: 1.6;
+  background: #dbecfc;
+  color: #0285ff;
+}
+
+/* 已完成 / 成功：浅绿底 + 绿字 */
+.tool-summary .completed,
+.tool-summary .success {
+  background: #d7f2e1;
+  color: #008635;
+}
+
+/* 失败：浅红底 + 红字 */
+.tool-summary .error {
+  background: #fbdedd;
+  color: #e02e2a;
+}
+
+/* 执行中：浅蓝底 + 蓝字 */
+.tool-summary .running {
+  background: #dbecfc;
+  color: #0285ff;
 }
 </style>

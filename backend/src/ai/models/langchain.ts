@@ -44,7 +44,8 @@ import { calculatorTool } from '../tools/calculator.js'
 // tools：工具数组，传给 bindTools 让模型知道可用的工具清单
 // executeTool：统一工具执行入口，按名称分发到具体工具，executeToolAndGetAnswer 中使用
 import { tools, executeTool } from '../tools/index.js'
-
+// 导入 Token 预算裁剪的调试测试函数（仅学习/验证用，见 tokenCounter.ts 末尾说明）
+import { testTokenBudget } from '../utils/tokenCounter.js'
 /**
  * 初始化 LangChain 聊天模型实例。
  *
@@ -752,3 +753,7 @@ export async function* streamAgentWithHistory(
 
   throw new Error(`Agent 超过最大执行次数：${MAX_ITERATIONS}`)
 }
+
+// 模块加载时执行一次 Token 预算裁剪的调试打印（学习验证用）。
+// ⚠️ 生产部署前应删除此行，避免服务启动时产生无意义的控制台输出。
+testTokenBudget()

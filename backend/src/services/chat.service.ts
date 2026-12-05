@@ -22,6 +22,7 @@ import {
   executeToolAndGetAnswer,
   type AgentToolTrace,
 } from '../ai/models/langchain.js'
+import * as messageToolTraceService from './messageToolTrace.service.js'
 
 /**
  * 对话消息结构（与模型接口保持一致）
@@ -243,55 +244,87 @@ export async function* chatWithConversationLangChainStream(
     throw new Error('消息内容不能为空')
   }
 
-  // 1. 查询本次问题之前的最近 20 条历史消息，作为模型上下文窗口
   const recentMessages = await messageService.getRecentMessages(conversationId, 20)
 
-  // 2. 只保留模型需要的 role/content，并限制为 user/assistant 两种角色
   const history = recentMessages
-    .filter((item) => {
-      return item.role === 'user' || item.role === 'assistant'
-    })
+    .filter((item) => item.role === 'user' || item.role === 'assistant')
     .map((item) => ({
       role: item.role as 'user' | 'assistant',
       content: item.content,
     }))
 
-  // 3. 在模型调用前保存当前用户消息；下次对话会把它包含在历史中
+  // 1. 保存用户消息
   await messageService.createMessage({
     conversationId,
     role: 'user',
     content,
   })
 
-  // 4. answer 用于聚合所有增量片段，chunk 则实时交给调用方
+  // 2. 创建助手占位消息，获取 messageId
+  const assistantMessage = await messageService.createMessage({
+    conversationId,
+    role: 'assistant',
+    content: '正在生成...',
+  })
+
   let answer = ''
-  // 收集 Agent 工具调用记录（含 running 与 success/error 快照），仅用于日志排查，
-  // 当前不写入数据库；前端过程展示依赖 onToolTrace 的实时事件
+
+  // 收集本次对话的全部工具调用快照，仅用于生成结束后的汇总日志（不参与落库与前端展示）
   const toolTraces: AgentToolTrace[] = []
+
+  // 同一次工具调用会先后触发 running 与 success/error 两个回调，
+  // 必须保证 running 的 INSERT 先落库、success/error 的 UPDATE 后执行，
+  // 否则 UPDATE 会因找不到记录而静默失败（affectedRows=0，结果丢失）。
+  // 因此用 Map<callId, Promise> 对同一 callId 做串行排队：
+  // 后到的事件链到前一个任务之后（.then），不同 callId 之间仍可并发写入。
+  const tracePersistenceTasks = new Map<string, Promise<void>>()
+
   try {
     for await (const chunk of streamAgentWithHistory(history, content, signal, (trace) => {
-      // 收集工具执行过程
       toolTraces.push(trace)
-
-      // 输出工具调用记录，方便后端调试
       console.log('[Agent Tool Trace]', trace)
 
-      // 将工具追踪事件通知 Controller
+      // 取该 callId 上一次的写入任务；首次出现则用已完成的 Promise 作为起点
+      const previousTask = tracePersistenceTasks.get(trace.callId) ?? Promise.resolve()
+
+      // 链到上一次任务之后，保证同一 callId 的写入严格按 running → result 顺序执行
+      const task = previousTask.then(async () => {
+        if (trace.status === 'running') {
+          await messageToolTraceService.createToolTrace({
+            message_id: assistantMessage.id,
+            call_id: trace.callId,
+            tool_name: trace.toolName,
+            args: trace.args,
+            status: 'running',
+          })
+        } else {
+          await messageToolTraceService.updateToolTrace(assistantMessage.id, trace.callId, {
+            status: trace.status,
+            result: trace.result ?? null,
+            error: trace.error ?? null,
+            duration: trace.duration ?? null,
+          })
+        }
+      })
+
+      tracePersistenceTasks.set(trace.callId, task)
+
+      // 保持原有 SSE 工具追踪推送
       onToolTrace?.(trace)
     })) {
       answer += chunk
       yield chunk
     }
+
     console.log('[Agent Tool Traces Summary]', toolTraces)
   } finally {
-    // 5. 无论正常完成、用户取消还是生成异常，只要有内容就保存；
-    // 这样前端看到的部分回答与下次请求读取到的历史保持一致
+    // 3. 等待所有工具记录写入完成，避免消息删除时产生外键冲突
+    await Promise.allSettled([...tracePersistenceTasks.values()])
+
     if (answer.trim()) {
-      await messageService.createMessage({
-        conversationId,
-        role: 'assistant',
-        content: answer,
-      })
+      await messageService.updateMessageContent(assistantMessage.id, answer)
+    } else {
+      await messageService.deleteMessageById(assistantMessage.id)
     }
   }
 }

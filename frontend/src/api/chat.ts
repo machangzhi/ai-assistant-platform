@@ -80,6 +80,8 @@ export interface MessageDTO {
   role: 'user' | 'assistant'
   content: string
   created_at: string
+  /** 该消息关联的工具调用记录；加载历史消息时由后端一并带回，前端据此展示执行过程 */
+  toolTraces?: AgentToolTrace[]
 }
 
 /**
