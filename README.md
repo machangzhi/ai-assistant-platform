@@ -6,6 +6,7 @@
 
 - 多会话管理：新建、切换、重命名、删除、清空历史
 - 消息持久化：用户消息与 AI 回答落库 MySQL，刷新页面不丢失
+- 工具调用记录落库：AI 工具调用的参数 / 状态 / 结果写入 `message_tool_traces`，前端可展示执行过程，刷新不丢失
 - 流式输出：基于 SSE 逐字返回，支持中途"停止生成"
 - 会话上下文：服务端自动读取最近 20 条消息构建对话上下文
 - Markdown 渲染：代码高亮 + 一键复制，渲染结果经 DOMPurify 清理防 XSS
@@ -129,16 +130,17 @@ npm run dev
 
 ## 数据库表结构
 
-项目未自带迁移脚本，需手动建表。以下 SQL 依据代码中的字段推断，字段类型可按实际情况调整：
+项目未自带迁移脚本，需手动建表。以下 SQL 与仓库根目录 `ai_assistant.sql`（Navicat 导出的真实结构）保持一致；建表需按外键依赖顺序执行（`conversations` → `messages` → `message_tool_traces`），或在执行前先 `SET FOREIGN_KEY_CHECKS = 0`。
 
 ```sql
 -- 用户表（示例模块）
 CREATE TABLE IF NOT EXISTS users (
-  id INT UNSIGNED NOT NULL AUTO_INCREMENT,
+  id INT NOT NULL AUTO_INCREMENT,
   username VARCHAR(50) NOT NULL,
-  email VARCHAR(100) NOT NULL,
+  email VARCHAR(100) NULL DEFAULT NULL,
+  created_at TIMESTAMP NULL DEFAULT CURRENT_TIMESTAMP,
   PRIMARY KEY (id)
-) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_unicode_ci;
 
 -- 会话表
 CREATE TABLE IF NOT EXISTS conversations (
@@ -146,26 +148,47 @@ CREATE TABLE IF NOT EXISTS conversations (
   title VARCHAR(100) NOT NULL DEFAULT '新对话',
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
   updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
-  PRIMARY KEY (id),
-  KEY idx_updated_at (updated_at)
-) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+  PRIMARY KEY (id)
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci;
 
 -- 消息表
 CREATE TABLE IF NOT EXISTS messages (
   id CHAR(36) NOT NULL,
   conversation_id CHAR(36) NOT NULL,
-  role ENUM('user', 'assistant') NOT NULL,
-  content TEXT NOT NULL,
+  role VARCHAR(20) NOT NULL,
+  content LONGTEXT NOT NULL,
   created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  sequence_id BIGINT NOT NULL AUTO_INCREMENT,
   PRIMARY KEY (id),
-  KEY idx_conversation_created (conversation_id, created_at),
+  UNIQUE KEY sequence_id (sequence_id),
+  KEY idx_conversation_id (conversation_id),
   CONSTRAINT fk_messages_conversation
     FOREIGN KEY (conversation_id) REFERENCES conversations (id)
     ON DELETE CASCADE
-) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4;
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci;
+
+-- 工具调用记录表（AI 工具调用的参数 / 状态 / 结果）
+CREATE TABLE IF NOT EXISTS message_tool_traces (
+  id CHAR(36) NOT NULL,
+  message_id CHAR(36) NOT NULL,
+  call_id VARCHAR(100) NOT NULL,
+  tool_name VARCHAR(100) NOT NULL,
+  args JSON NOT NULL,
+  status VARCHAR(20) NOT NULL,
+  result LONGTEXT NULL,
+  error LONGTEXT NULL,
+  duration INT NULL DEFAULT NULL,
+  created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+  PRIMARY KEY (id),
+  UNIQUE KEY uk_message_call_id (message_id, call_id),
+  KEY idx_message_id (message_id),
+  CONSTRAINT fk_tool_traces_message
+    FOREIGN KEY (message_id) REFERENCES messages (id)
+    ON DELETE CASCADE
+) ENGINE = InnoDB DEFAULT CHARSET = utf8mb4 COLLATE = utf8mb4_0900_ai_ci;
 ```
 
-> `ON DELETE CASCADE` 保证删除会话时其消息自动清理，与 `conversation.service.ts` 中的注释一致。
+> 级联说明：删除会话 → 其 `messages` 自动清理（`fk_messages_conversation`）；删除消息 → 其 `message_tool_traces` 自动清理（`fk_tool_traces_message`），均为 `ON DELETE CASCADE`。`messages.sequence_id` 为全局自增序号，用于保证同毫秒内消息的严格顺序（查询按 `sequence_id` 排序而非 `created_at`）。
 
 ## API 一览
 
