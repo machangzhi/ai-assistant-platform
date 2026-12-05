@@ -586,6 +586,12 @@ export async function executeToolAndGetAnswer(
  * 后端通过 SSE 实时推送给前端，前端据此展示"执行中/成功/失败"的过程卡片。
  */
 export interface AgentToolTrace {
+  /**
+   * 工具调用唯一 ID，直接沿用模型返回的 tool_call_id。
+   * 同一次调用的 running / success / error 事件共用此 ID，
+   * 前端据此把多条事件合并为一张过程卡片。
+   */
+  callId: string
   /** 工具名称，与注册中心 tools 中的 name 一致 */
   toolName: string
   /** 模型生成的原始调用参数 */
@@ -700,6 +706,8 @@ export async function* streamAgentWithHistory(
 
       // 创建工具调用记录
       const trace: AgentToolTrace = {
+        // 沿用模型返回的 tool_call_id，保证同一次调用的多条事件能被前端对应起来
+        callId: toolCall.id,
         toolName: toolCall.name,
         args: toolCall.args,
         status: 'running',
