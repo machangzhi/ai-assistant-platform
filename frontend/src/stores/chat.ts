@@ -340,13 +340,12 @@ export const useChatStore = defineStore('chat', () => {
 
           reactiveAssistantMessage.toolTraces ??= []
 
-          // 后端没有下发 tool_call_id，因此用"工具名 + 参数 JSON"识别同一次调用：
-          // running 事件先 push 一条记录，success/error 事件再覆盖同一条，
-          // 避免界面把一次调用显示成多张卡片；不同参数或不同工具则分别保留。
+          // 同一次工具调用会先后收到 running 与 success/error 两条事件，
+          // 二者 callId 相同（后端复用模型返回的 tool_call_id，见 langchain.ts）。
+          // 因此按 callId 查找已有记录：找到就原地替换，找不到才新增，
+          // 避免把一次调用在界面上显示成多张卡片。
           const existingIndex = reactiveAssistantMessage.toolTraces.findIndex(
-            (item) =>
-              item.toolName === trace.toolName &&
-              JSON.stringify(item.args) === JSON.stringify(trace.args),
+            (item) => item.callId === trace.callId,
           )
 
           if (existingIndex !== -1) {

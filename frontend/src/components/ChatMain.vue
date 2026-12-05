@@ -103,11 +103,9 @@ function handleScroll() {
         <!-- Agent 工具调用过程：仅 AI 消息且收到工具事件时展示；
              位于正文上方，体现"先调用工具、再生成回答"的执行顺序 -->
         <div v-if="message.role === 'assistant' && message.toolTraces?.length" class="tool-traces">
-          <div
-            v-for="(trace, index) in message.toolTraces"
-            :key="`${trace.toolName}-${index}`"
-            class="tool-trace"
-          >
+          <!-- key 用 callId 而不是数组下标：同一次调用的状态更新（running→success/error）
+               会复用同一个 DOM 节点，避免列表重建或错位；callId 全局唯一，比下标更稳定 -->
+          <div v-for="trace in message.toolTraces" :key="trace.callId" class="tool-trace">
             <div class="tool-header">
               <div class="tool-name">
                 <!-- running 使用旋转 Loading，success/error 分别用绿勾与红叉，

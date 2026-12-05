@@ -15,6 +15,12 @@ export type MessageRole = 'user' | 'assistant'
  * Store 负责把后续状态合并到已有记录，组件据此实时更新展示。
  */
 export interface AgentToolTrace {
+  /**
+   * 工具调用唯一 ID，与后端 AgentToolTrace.callId 一一对应。
+   * 同一次调用的 running 与 success/error 事件 callId 相同，
+   * Store 据此合并到同一条记录，组件则用它作为列表 key。
+   */
+  callId: string
   /** 工具名称，例如 calculator、get_current_time */
   toolName: string
   /** 模型生成的调用参数，用于界面展示和问题排查 */
