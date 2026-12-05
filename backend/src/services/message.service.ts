@@ -14,6 +14,7 @@ import { randomUUID } from 'node:crypto'
 
 import * as messageRepository from '../repositories/message.repository.js'
 import * as conversationRepository from '../repositories/conversation.repository.js'
+import * as messageToolTraceService from './messageToolTrace.service.js'
 
 /** 允许写入数据库的消息角色 */
 type MessageRole = 'user' | 'assistant'
@@ -67,6 +68,7 @@ export async function createMessage(input: CreateMessageInput) {
 
 /**
  * 获取会话消息（全量，按时间正序）
+ * 同时加载每条消息关联的工具调用记录
  * @throws 会话不存在
  */
 export async function getMessages(conversationId: string) {
@@ -77,7 +79,33 @@ export async function getMessages(conversationId: string) {
     throw new Error('会话不存在')
   }
 
-  return messageRepository.findMessagesByConversationId(conversationId)
+  // 查询会话全部消息
+  const messages = await messageRepository.findMessagesByConversationId(conversationId)
+
+  // 为每条消息加载工具调用记录
+  const messagesWithToolTraces = await Promise.all(
+    messages.map(async (message) => {
+      const traces = await messageToolTraceService.getToolTracesByMessageId(message.id)
+
+      return {
+        ...message,
+        // 数据库下划线字段 → 前端驼峰字段（call_id → callId 等），
+        // 与前端 AgentToolTrace 类型保持一致；数据库的 NULL 用 ?? 转成 undefined，
+        // 避免把 null 传给前端的可选字段
+        toolTraces: traces.map((trace) => ({
+          callId: trace.call_id,
+          toolName: trace.tool_name,
+          args: trace.args,
+          status: trace.status,
+          result: trace.result ?? undefined,
+          error: trace.error ?? undefined,
+          duration: trace.duration ?? undefined,
+        })),
+      }
+    }),
+  )
+
+  return messagesWithToolTraces
 }
 
 /**
@@ -113,4 +141,29 @@ export async function getRecentMessages(conversationId: string, limit: number = 
   }
 
   return messageRepository.findRecentMessages(conversationId, limit)
+}
+
+/**
+ * 更新指定消息的内容
+ *
+ * @param messageId 消息 ID
+ * @param content 新的消息内容
+ */
+export async function updateMessageContent(messageId: string, content: string) {
+  if (!messageId.trim()) {
+    throw new Error('消息 ID 不能为空')
+  }
+
+  return messageRepository.updateMessageContent(messageId, content)
+}
+
+/**
+ * 删除指定消息
+ */
+export async function deleteMessageById(messageId: string) {
+  if (!messageId.trim()) {
+    throw new Error('消息 ID 不能为空')
+  }
+
+  return messageRepository.deleteMessageById(messageId)
 }

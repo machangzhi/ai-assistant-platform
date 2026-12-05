@@ -61,11 +61,13 @@ export const useChatStore = defineStore('chat', () => {
     try {
       const data = await getMessagesApi(conversationId)
 
-      // DTO 转视图模型：去除 created_at 等暂时用不到的字段
+      // DTO 转视图模型：去除 created_at 等暂时用不到的字段；
+      // toolTraces 缺省时给空数组，保证模板里可直接用 .length 判断而不必每次 ?.
       conversation.messages = data.map((item) => ({
         id: item.id,
         role: item.role,
         content: item.content,
+        toolTraces: item.toolTraces ?? [],
       }))
     } catch (error) {
       console.error('加载历史消息失败：', error)

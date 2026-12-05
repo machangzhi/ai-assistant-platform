@@ -61,10 +61,13 @@ export async function findMessagesByConversationId(conversationId: string) {
       conversation_id,
       role,
       content,
-      created_at
+      created_at,
+      sequence_id
     FROM messages
     WHERE conversation_id = ?
-    ORDER BY created_at ASC, id ASC
+    -- 用自增 sequence_id 排序而非 created_at：同一毫秒插入的多条消息，
+    -- created_at 可能相同导致顺序不确定，sequence_id 能保证严格的插入顺序
+    ORDER BY sequence_id ASC
   `
 
   const [rows] = await pool.execute(sql, [conversationId])
@@ -89,27 +92,73 @@ export async function deleteMessagesByConversationId(conversationId: string) {
 
 /**
  * 查询最近 N 条消息
- * 数据库层先按时间倒序取 N 条（效率最高），
- * 再在内存中 reverse 成正序，方便直接作为对话上下文传给模型。
+ * 先按 sequence_id 倒序获取最新 N 条，
+ * 再翻转为正序，保证对话上下文顺序正确。
  *
  * @param conversationId 会话 ID
  * @param limit 取多少条，默认 20
- *
- * 提示：MySQL 预编译语句对 LIMIT ? 的参数类型较敏感，
- * 若遇到 "Incorrect arguments to mysqld_stmt_execute"，
- * 可改为校验后拼接数字，或使用 pool.query。
  */
 export async function findRecentMessages(conversationId: string, limit: number = 20) {
+  // 夹紧 limit 到 [1, 100]，并用 Math.floor 转成整数：
+  // 一是防止非法值（负数、0、超大数）拖垮查询；
+  // 二是 MySQL 预编译对 LIMIT ? 的参数类型较敏感，传整数可规避
+  // "Incorrect arguments to mysqld_stmt_execute" 报错
+  const safeLimit = Math.max(1, Math.min(Math.floor(limit), 100))
+
   const sql = `
-    SELECT id, conversation_id, role, content, created_at
+    SELECT
+      id,
+      conversation_id,
+      role,
+      content,
+      created_at,
+      sequence_id
     FROM messages
     WHERE conversation_id = ?
-    ORDER BY created_at DESC, id DESC
+    ORDER BY sequence_id DESC
     LIMIT ?
   `
 
-  const [rows] = await pool.execute(sql, [conversationId, limit])
+  const [rows] = await pool.execute(sql, [conversationId, safeLimit])
 
-  // 倒序取出后翻转为正序，保持对话的自然时间顺序
+  // 最新消息在前，翻转后恢复正序
   return (rows as Message[]).reverse()
+}
+
+/**
+ * 更新指定消息的内容
+ *
+ * 用于 Agent 流式生成过程中：
+ * 先创建空的 assistant 消息，
+ * 等生成完成后再更新最终内容。
+ *
+ * @param messageId 消息 ID
+ * @param content 最新消息内容
+ */
+export async function updateMessageContent(messageId: string, content: string) {
+  const sql = `
+    UPDATE messages
+    SET content = ?
+    WHERE id = ?
+  `
+
+  const [result] = await pool.execute(sql, [content, messageId])
+
+  return result
+}
+
+/**
+ * 删除指定消息
+ *
+ * 删除消息时，关联的工具调用记录由数据库外键级联删除。
+ */
+export async function deleteMessageById(messageId: string) {
+  const sql = `
+    DELETE FROM messages
+    WHERE id = ?
+  `
+
+  const [result] = await pool.execute(sql, [messageId])
+
+  return result
 }
