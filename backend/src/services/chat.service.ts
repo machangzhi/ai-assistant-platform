@@ -23,6 +23,9 @@ import {
   type AgentToolTrace,
 } from '../ai/models/langchain.js'
 import * as messageToolTraceService from './messageToolTrace.service.js'
+// 历史消息按 Token 预算裁剪工具：避免旧对话把上下文撑爆模型窗口
+// 注意：Node ESM 下相对导入必须带 .js 后缀，否则运行时报 ERR_MODULE_NOT_FOUND
+import { trimMessagesByTokenBudget } from '../ai/utils/tokenCounter.js'
 
 /**
  * 对话消息结构（与模型接口保持一致）
@@ -244,14 +247,28 @@ export async function* chatWithConversationLangChainStream(
     throw new Error('消息内容不能为空')
   }
 
+  // 读取最近 20 条历史消息：先按条数粗筛，再按 Token 预算精筛，双重限制上下文长度
   const recentMessages = await messageService.getRecentMessages(conversationId, 20)
 
+  // 过滤并转换为 Agent 所需的消息格式：
+  // 数据库里可能混有 system 等角色，这里只保留参与多轮对话的 user / assistant
   const history = recentMessages
     .filter((item) => item.role === 'user' || item.role === 'assistant')
     .map((item) => ({
       role: item.role as 'user' | 'assistant',
       content: item.content,
     }))
+
+  // 历史消息 Token 预算上限。
+  // 2000 是留有余量的经验值：既保证多轮上下文连贯，又给当前问题与模型输出留出窗口空间
+  const HISTORY_TOKEN_BUDGET = 2000
+
+  // 按「完整对话轮次」裁剪历史消息：
+  // 从最新一轮往前保留，宁可少留一轮也不把一轮问答拆断，避免模型看到残缺上下文
+  const historyBudgetResult = trimMessagesByTokenBudget(history, HISTORY_TOKEN_BUDGET)
+
+  // 最终传给 Agent 的历史消息（可能少于上面的 20 条，取决于 Token 占用）
+  const trimmedHistory = historyBudgetResult.messages
 
   // 1. 保存用户消息
   await messageService.createMessage({
@@ -280,7 +297,7 @@ export async function* chatWithConversationLangChainStream(
   const tracePersistenceTasks = new Map<string, Promise<void>>()
 
   try {
-    for await (const chunk of streamAgentWithHistory(history, content, signal, (trace) => {
+    for await (const chunk of streamAgentWithHistory(trimmedHistory, content, signal, (trace) => {
       toolTraces.push(trace)
       console.log('[Agent Tool Trace]', trace)
 
