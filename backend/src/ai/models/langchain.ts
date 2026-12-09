@@ -36,6 +36,7 @@ import {
   SystemMessage,
   HumanMessage,
   AIMessage,
+  AIMessageChunk,
   ToolMessage,
   BaseMessage,
 } from '@langchain/core/messages'
@@ -44,8 +45,7 @@ import { calculatorTool } from '../tools/calculator.js'
 // tools：工具数组，传给 bindTools 让模型知道可用的工具清单
 // executeTool：统一工具执行入口，按名称分发到具体工具，executeToolAndGetAnswer 中使用
 import { tools, executeTool } from '../tools/index.js'
-// 导入 Token 预算裁剪的调试测试函数（仅学习/验证用，见 tokenCounter.ts 末尾说明）
-import { testTokenBudget } from '../utils/tokenCounter.js'
+
 /**
  * 初始化 LangChain 聊天模型实例。
  *
@@ -608,18 +608,23 @@ export interface AgentToolTrace {
 }
 
 /**
- * Agent + 历史消息 + 流式输出。
+ * Agent + 历史消息 + 流式输出（工具调用循环）。
  *
- * 执行流程：
- * 1. 将历史消息和当前问题放入上下文；
- * 2. 每轮先调用绑定工具的模型，判断是否需要工具；
- * 3. 若有 tool_calls：通过 onToolTrace 通知"开始执行"，执行工具后再次通知结果，
- *    并把 ToolMessage 回填到消息历史，进入下一轮；
- * 4. 若没有 tool_calls：改用 langChainModel.stream 对最终答案逐块输出。
+ * 执行流程（每轮迭代）：
+ * 1. 把历史消息与当前问题转换为 LangChain 消息对象，当前问题固定放在最后；
+ * 2. 用 modelWithTools.stream（而非 invoke）发起流式请求：
+ *    - 每收到一个文本 chunk 立即 yield，「先思考再调工具」的过渡文本也能实时上屏；
+ *    - 同时用 AIMessageChunk.concat 把全部 chunk 聚合成一条完整消息，
+ *      以便读取本轮模型给出的 tool_calls；
+ * 3. 若聚合结果带 tool_calls：通过 onToolTrace 上报「开始执行」，逐个执行工具、
+ *    把 ToolMessage 回填进上下文，进入下一轮；
+ * 4. 若没有 tool_calls：说明本轮 content 已是最终答案，且它在第 2 步已随 chunk
+ *    流式输出过，因此这里直接 return，不能再 yield 一次，
+ *    否则前端按增量追加的方式会把同一段回答显示两遍。
  *
- * 为什么最终答案要重新 stream，而不是直接 yield aiMessage.content？
- * - 决策阶段用 invoke 是为了完整读取 tool_calls，此时 content 通常为空或只是过渡文本；
- * - 当模型决定不再用工具时，再发起一次 stream 调用，才能以 SSE 方式逐字返回自然语言答案。
+ * 为什么决策阶段也用 stream 而不是 invoke？
+ * - invoke 必须等模型全部生成完才返回，等待期间前端没有任何输出；
+ * - stream 既能把过渡文本实时发出去，又能通过 concat 聚合出 tool_calls，一次调用两用。
  *
  * @param history 历史对话（仅 user/assistant）
  * @param question 当前用户问题
@@ -638,6 +643,7 @@ export async function* streamAgentWithHistory(
     throw new Error('消息内容不能为空')
   }
 
+  // 工具调用循环的最大轮数，防止模型无限「调工具 → 再调工具」耗尽资源
   const MAX_ITERATIONS = 5
 
   // 构建完整消息历史：数据库中的 role/content 需要转换成 LangChain 消息对象，
@@ -659,38 +665,50 @@ export async function* streamAgentWithHistory(
       return
     }
 
-    // 第一步：模型判断是否需要调用工具
-    const aiMessage = await modelWithTools.invoke(messages, { signal })
+    // 第一步：流式请求模型，边收边发，同时聚合出完整消息用于判断是否要调用工具
+    const modelStream = await modelWithTools.stream(messages, { signal })
+
+    // 聚合容器：首块直接赋值，后续块通过 concat 合并（LangChain 的加法语义）
+    let fullMessage: AIMessageChunk | undefined
+
+    for await (const chunk of modelStream) {
+      if (signal?.aborted) {
+        return
+      }
+
+      // 聚合模型返回的所有 Chunk：concat 会合并 content 文本、tool_calls 分片与元信息
+      if (!fullMessage) {
+        fullMessage = chunk
+      } else {
+        fullMessage = fullMessage.concat(chunk)
+      }
+
+      // 实时向前端发送文本：让「我先查一下」这类过渡文本在工具执行前就能显示。
+      // 注意：这段文本已经在此处 yield 出去，调用方不要再重复输出聚合结果。
+      if (typeof chunk.content === 'string' && chunk.content) {
+        yield chunk.content
+      }
+    }
+
+    // 把聚合出的 AIMessageChunk 转成标准 AIMessage：
+    // 后续逻辑（messages.push、读取 tool_calls）按 AIMessage 语义处理更直观，
+    // tool_calls 在这里已从分片合并为完整数组。
+    const aiMessage = fullMessage
+      ? new AIMessage({
+          content: fullMessage.content,
+          tool_calls: fullMessage.tool_calls,
+          response_metadata: fullMessage.response_metadata,
+          usage_metadata: fullMessage.usage_metadata,
+        })
+      : new AIMessage('')
 
     messages.push(aiMessage)
 
     const toolCalls = aiMessage.tool_calls ?? []
 
-    // 第二步：没有工具调用，开始流式生成最终答案
+    // 第二步：没有工具调用，说明本轮就是在回答用户问题，
+    // 其文本已在上面随 chunk 实时 yield 过，这里直接结束，避免重复输出
     if (toolCalls.length === 0) {
-      const stream = await langChainModel.stream(messages, { signal })
-
-      for await (const chunk of stream) {
-        if (signal?.aborted) {
-          return
-        }
-
-        if (typeof chunk.content === 'string') {
-          yield chunk.content
-        } else if (Array.isArray(chunk.content)) {
-          for (const item of chunk.content) {
-            if (
-              typeof item === 'object' &&
-              item !== null &&
-              'text' in item &&
-              typeof item.text === 'string'
-            ) {
-              yield item.text
-            }
-          }
-        }
-      }
-
       return
     }
 
@@ -753,7 +771,3 @@ export async function* streamAgentWithHistory(
 
   throw new Error(`Agent 超过最大执行次数：${MAX_ITERATIONS}`)
 }
-
-// 模块加载时执行一次 Token 预算裁剪的调试打印（学习验证用）。
-// ⚠️ 生产部署前应删除此行，避免服务启动时产生无意义的控制台输出。
-testTokenBudget()
