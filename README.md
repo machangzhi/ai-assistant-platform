@@ -2,6 +2,8 @@
 
 一个前后端分离的 AI 聊天助手示例项目：后端基于 Express + TypeScript 对接 DeepSeek API，前端基于 Vue 3 + Element Plus，支持多会话管理、历史消息持久化与 SSE 流式输出。
 
+> 📖 想学习这个项目？推荐先读 [学习笔记](docs/LEARNING_GUIDE.md)，内含三条学习路线、四个核心难点拆解与配套练习。
+
 ## 功能特性
 
 - 多会话管理：新建、切换、重命名、删除、清空历史
